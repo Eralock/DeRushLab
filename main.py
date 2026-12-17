@@ -93,6 +93,13 @@ from core.story_engine import (
     normalize_story_arc,
 )
 from core.transcriber import TRANSCRIPT_INDEX_FILENAME, format_timecode, transcribe_project
+from core.updater import (
+    GITHUB_REPO,
+    ReleaseInfo,
+    check_latest_release,
+    download_update_installer,
+    launch_installer,
+)
 from core.visual_analyzer import analyze_video_visuals
 
 APP_DIR = (
@@ -630,6 +637,54 @@ class DerushWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class UpdateCheckWorker(QThread):
+    """Worker asynchrone : vérifie la dernière release sur GitHub."""
+
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, current_version: str, repo: str = GITHUB_REPO) -> None:
+        super().__init__()
+        self.current_version = current_version
+        self.repo = repo
+
+    def run(self) -> None:
+        try:
+            info = check_latest_release(self.current_version, repo=self.repo)
+            self.finished_ok.emit(info)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Worker asynchrone : télécharge l'installateur de mise à jour depuis GitHub."""
+
+    progress = Signal(int, int)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, url: str, filename: str) -> None:
+        super().__init__()
+        self.url = url
+        self.filename = filename
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            path = download_update_installer(
+                self.url,
+                self.filename,
+                progress_callback=lambda done, total: self.progress.emit(done, total),
+                cancel_event=self.cancel_event,
+            )
+            self.finished_ok.emit(str(path))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class StoryWorker(QThread):
     """Worker asynchrone : structuration narrative via ``story_engine.py``."""
 
@@ -675,6 +730,54 @@ class StoryWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class UpdateCheckWorker(QThread):
+    """Worker asynchrone : vérifie la dernière release sur GitHub."""
+
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, current_version: str, repo: str = GITHUB_REPO) -> None:
+        super().__init__()
+        self.current_version = current_version
+        self.repo = repo
+
+    def run(self) -> None:
+        try:
+            info = check_latest_release(self.current_version, repo=self.repo)
+            self.finished_ok.emit(info)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Worker asynchrone : télécharge l'installateur de mise à jour depuis GitHub."""
+
+    progress = Signal(int, int)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, url: str, filename: str) -> None:
+        super().__init__()
+        self.url = url
+        self.filename = filename
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            path = download_update_installer(
+                self.url,
+                self.filename,
+                progress_callback=lambda done, total: self.progress.emit(done, total),
+                cancel_event=self.cancel_event,
+            )
+            self.finished_ok.emit(str(path))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class ExportWorker(QThread):
     """Worker asynchrone : génération des exports (JSON, MD, EDL, XML, SRT, VTT, Jump Cut)."""
 
@@ -714,6 +817,54 @@ class ExportWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class UpdateCheckWorker(QThread):
+    """Worker asynchrone : vérifie la dernière release sur GitHub."""
+
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, current_version: str, repo: str = GITHUB_REPO) -> None:
+        super().__init__()
+        self.current_version = current_version
+        self.repo = repo
+
+    def run(self) -> None:
+        try:
+            info = check_latest_release(self.current_version, repo=self.repo)
+            self.finished_ok.emit(info)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Worker asynchrone : télécharge l'installateur de mise à jour depuis GitHub."""
+
+    progress = Signal(int, int)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, url: str, filename: str) -> None:
+        super().__init__()
+        self.url = url
+        self.filename = filename
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            path = download_update_installer(
+                self.url,
+                self.filename,
+                progress_callback=lambda done, total: self.progress.emit(done, total),
+                cancel_event=self.cancel_event,
+            )
+            self.finished_ok.emit(str(path))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class HardwareScanWorker(QThread):
     """Worker asynchrone : scan des composants CPU/RAM/GPU/CUDA."""
 
@@ -738,6 +889,54 @@ class CudaInstallWorker(QThread):
                 progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
             )
             self.finished_ok.emit(len(dlls))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class UpdateCheckWorker(QThread):
+    """Worker asynchrone : vérifie la dernière release sur GitHub."""
+
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, current_version: str, repo: str = GITHUB_REPO) -> None:
+        super().__init__()
+        self.current_version = current_version
+        self.repo = repo
+
+    def run(self) -> None:
+        try:
+            info = check_latest_release(self.current_version, repo=self.repo)
+            self.finished_ok.emit(info)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Worker asynchrone : télécharge l'installateur de mise à jour depuis GitHub."""
+
+    progress = Signal(int, int)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, url: str, filename: str) -> None:
+        super().__init__()
+        self.url = url
+        self.filename = filename
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            path = download_update_installer(
+                self.url,
+                self.filename,
+                progress_callback=lambda done, total: self.progress.emit(done, total),
+                cancel_event=self.cancel_event,
+            )
+            self.finished_ok.emit(str(path))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -768,6 +967,54 @@ class DriverInstallWorker(QThread):
                 self.finished_ok.emit("Installation NVIDIA via winget terminée.")
             else:
                 self.failed.emit(proc.stderr.strip() or proc.stdout.strip() or "Échec winget.")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class UpdateCheckWorker(QThread):
+    """Worker asynchrone : vérifie la dernière release sur GitHub."""
+
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, current_version: str, repo: str = GITHUB_REPO) -> None:
+        super().__init__()
+        self.current_version = current_version
+        self.repo = repo
+
+    def run(self) -> None:
+        try:
+            info = check_latest_release(self.current_version, repo=self.repo)
+            self.finished_ok.emit(info)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Worker asynchrone : télécharge l'installateur de mise à jour depuis GitHub."""
+
+    progress = Signal(int, int)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, url: str, filename: str) -> None:
+        super().__init__()
+        self.url = url
+        self.filename = filename
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            path = download_update_installer(
+                self.url,
+                self.filename,
+                progress_callback=lambda done, total: self.progress.emit(done, total),
+                cancel_event=self.cancel_event,
+            )
+            self.finished_ok.emit(str(path))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -1974,7 +2221,7 @@ class MainWindow(QMainWindow):
     def _on_show_credits(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle("Crédits — DeRushLab")
-        dlg.setFixedSize(360, 250)
+        dlg.setFixedSize(410, 340)
         layout = QVBoxLayout(dlg)
         layout.setAlignment(Qt.AlignCenter)
         layout.setSpacing(10)
@@ -2001,10 +2248,167 @@ class MainWindow(QMainWindow):
         lbl_author.setStyleSheet("font-size: 14px; font-weight: 600; color: #10B981;")
         layout.addWidget(lbl_author)
 
+        lbl_update_status = QLabel(f"Dépôt GitHub : {GITHUB_REPO}")
+        lbl_update_status.setAlignment(Qt.AlignCenter)
+        lbl_update_status.setWordWrap(True)
+        lbl_update_status.setStyleSheet("font-size: 12px; color: #9CA3AF;")
+        layout.addWidget(lbl_update_status)
+
+        progress_update = QProgressBar()
+        progress_update.setRange(0, 100)
+        progress_update.setValue(0)
+        progress_update.setFixedWidth(330)
+        progress_update.setVisible(False)
+        layout.addWidget(progress_update, alignment=Qt.AlignCenter)
+
+        btn_update = QPushButton("Mise à jour auto (GitHub)")
+        btn_update.setFixedWidth(240)
+        layout.addWidget(btn_update, alignment=Qt.AlignCenter)
+
         btn_close = QPushButton("Fermer")
         btn_close.setObjectName("PrimaryButton")
+        btn_close.setFixedWidth(160)
         btn_close.clicked.connect(dlg.accept)
-        layout.addWidget(btn_close)
+        layout.addWidget(btn_close, alignment=Qt.AlignCenter)
+
+        state: dict[str, Any] = {"check_worker": None, "dl_worker": None}
+
+        def _cleanup_workers() -> None:
+            dl_w = state.get("dl_worker")
+            if dl_w is not None and dl_w.isRunning():
+                dl_w.cancel()
+                dl_w.wait(1500)
+            chk_w = state.get("check_worker")
+            if chk_w is not None and chk_w.isRunning():
+                chk_w.wait(1500)
+
+        dlg.finished.connect(lambda _res: _cleanup_workers())
+
+        def _start_download(info: ReleaseInfo) -> None:
+            if not info.asset_url or not info.asset_name:
+                QMessageBox.information(
+                    dlg,
+                    "Mise à jour disponible",
+                    f"La version v{info.version} est disponible sur GitHub, "
+                    "mais aucun installateur .exe n'est attaché.\n\n"
+                    "Ouverture de la page GitHub Releases.",
+                )
+                QDesktopServices.openUrl(QUrl(info.html_url))
+                return
+
+            btn_update.setEnabled(False)
+            btn_update.setText("Téléchargement en cours...")
+            progress_update.setRange(0, 100)
+            progress_update.setValue(0)
+            progress_update.setVisible(True)
+            lbl_update_status.setStyleSheet("font-size: 12px; color: #93C5FD;")
+            lbl_update_status.setText(f"Téléchargement de {info.asset_name}...")
+
+            dl_worker = UpdateDownloadWorker(info.asset_url, info.asset_name)
+            state["dl_worker"] = dl_worker
+
+            def _on_dl_progress(done: int, total: int) -> None:
+                if total > 0:
+                    pct = min(100, int((done * 100) / total))
+                    done_mb = done / (1024 * 1024)
+                    total_mb = total / (1024 * 1024)
+                    progress_update.setRange(0, 100)
+                    progress_update.setValue(pct)
+                    lbl_update_status.setText(
+                        f"Téléchargement : {pct}% ({done_mb:.1f} / {total_mb:.1f} Mo)"
+                    )
+                else:
+                    progress_update.setRange(0, 0)
+                    done_mb = done / (1024 * 1024)
+                    lbl_update_status.setText(f"Téléchargement : {done_mb:.1f} Mo")
+
+            def _on_dl_ok(installer_path_str: str) -> None:
+                progress_update.setRange(0, 100)
+                progress_update.setValue(100)
+                lbl_update_status.setStyleSheet("font-size: 12px; color: #10B981;")
+                lbl_update_status.setText("Téléchargement terminé. Lancement de l'installateur...")
+                try:
+                    launch_installer(Path(installer_path_str))
+                    dlg.accept()
+                    self.close()
+                except Exception as exc:
+                    btn_update.setEnabled(True)
+                    btn_update.setText("Mise à jour auto (GitHub)")
+                    progress_update.setVisible(False)
+                    lbl_update_status.setStyleSheet("font-size: 12px; color: #F87171;")
+                    lbl_update_status.setText(f"Erreur au lancement : {exc}")
+
+            def _on_dl_fail(err: str) -> None:
+                btn_update.setEnabled(True)
+                btn_update.setText("Mise à jour auto (GitHub)")
+                progress_update.setVisible(False)
+                lbl_update_status.setStyleSheet("font-size: 12px; color: #F87171;")
+                lbl_update_status.setText(err)
+
+            dl_worker.progress.connect(_on_dl_progress)
+            dl_worker.finished_ok.connect(_on_dl_ok)
+            dl_worker.failed.connect(_on_dl_fail)
+            dl_worker.start()
+
+        def _on_check_clicked() -> None:
+            btn_update.setEnabled(False)
+            btn_update.setText("Vérification...")
+            progress_update.setRange(0, 0)
+            progress_update.setVisible(True)
+            lbl_update_status.setStyleSheet("font-size: 12px; color: #93C5FD;")
+            lbl_update_status.setText("Vérification de la dernière version sur GitHub...")
+
+            chk_worker = UpdateCheckWorker(version, GITHUB_REPO)
+            state["check_worker"] = chk_worker
+
+            def _on_check_ok(info: ReleaseInfo) -> None:
+                progress_update.setVisible(False)
+                progress_update.setRange(0, 100)
+                btn_update.setEnabled(True)
+                btn_update.setText("Mise à jour auto (GitHub)")
+
+                if not info.update_available:
+                    lbl_update_status.setStyleSheet("font-size: 12px; color: #10B981;")
+                    lbl_update_status.setText(
+                        f"Vous utilisez déjà la dernière version (v{version})."
+                    )
+                    return
+
+                size_mb = (
+                    f" ({info.asset_size / (1024 * 1024):.1f} Mo)"
+                    if info.asset_size > 0
+                    else ""
+                )
+                lbl_update_status.setStyleSheet("font-size: 12px; color: #FBBF24;")
+                lbl_update_status.setText(
+                    f"Nouvelle version disponible : v{info.version}{size_mb}"
+                )
+                reply = QMessageBox.question(
+                    dlg,
+                    "Mise à jour disponible",
+                    f"Une nouvelle version de DeRushLab est disponible :\n"
+                    f"• Version actuelle : v{version}\n"
+                    f"• Nouvelle version : v{info.version}{size_mb}\n\n"
+                    f"Télécharger et lancer la mise à jour maintenant ?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.Yes,
+                )
+                if reply == QMessageBox.Yes:
+                    _start_download(info)
+
+            def _on_check_fail(err: str) -> None:
+                progress_update.setVisible(False)
+                progress_update.setRange(0, 100)
+                btn_update.setEnabled(True)
+                btn_update.setText("Mise à jour auto (GitHub)")
+                lbl_update_status.setStyleSheet("font-size: 12px; color: #F87171;")
+                lbl_update_status.setText(err)
+
+            chk_worker.finished_ok.connect(_on_check_ok)
+            chk_worker.failed.connect(_on_check_fail)
+            chk_worker.start()
+
+        btn_update.clicked.connect(_on_check_clicked)
         dlg.exec()
 
     def _resolve_asset_path(self, rel_path: str) -> Path:
