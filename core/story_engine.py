@@ -1,0 +1,709 @@
+"""Moteur de fil rouge scénaristique et d'assemblage narratif (Story Engine).
+
+Charge ``transcript_index.json`` (et optionnellement ``audio_analysis.json``),
+découpe la transcription en fenêtres glissantes pour supporter des rushes de 6h+,
+sélectionne les plans via LLM (ou mode déterministe de secours) avec garde-fou
+strict anti-hallucination sur les ``segment_id`` et timecodes sources, puis
+produit ``story_skeleton.json`` et met à jour ``project_state.json``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import unicodedata
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+from core.audio_extract import AUDIO_ANALYSIS_FILENAME
+from core.ingest import atomic_write_json, load_project_state, update_project_state
+from core.transcriber import TRANSCRIPT_INDEX_FILENAME
+from core.visual_analyzer import VISUAL_INDEX_FILENAME
+
+STORY_SKELETON_FILENAME = "story_skeleton.json"
+
+
+class StoryEngineError(RuntimeError):
+    """Erreur levée lors de la structuration narrative."""
+
+
+def _normalize_text(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    without_accents = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9\s]+", " ", without_accents)
+
+
+def _tokenize(text: str) -> set[str]:
+    return {tok for tok in _normalize_text(text).split() if len(tok) >= 3}
+
+
+def load_story_arc_preset(templates_path: str | Path, arc_id: str) -> dict[str, Any]:
+    """Charge un modèle d'arc narratif depuis ``templates/story_arcs.json``."""
+    path = Path(templates_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Fichier de templates introuvable : {path}")
+    with path.open("r", encoding="utf-8") as handle:
+        data = json.load(handle)
+
+    arcs = data.get("arcs", [])
+    for arc in arcs:
+        if arc.get("id") == arc_id:
+            return arc
+    available = [str(a.get("id")) for a in arcs]
+    raise StoryEngineError(
+        f"Arc narratif '{arc_id}' introuvable dans {path}. Disponibles : {', '.join(available)}"
+    )
+
+
+def normalize_story_arc(
+    story_arc: dict[str, Any],
+    *,
+    default_target_duration_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Normalise un preset ``story_arcs.json`` ou un fil rouge personnalisé."""
+    if "etapes" in story_arc:
+        raw_steps = story_arc.get("etapes") or []
+        if not raw_steps:
+            raise StoryEngineError("Le fil rouge personnalisé doit contenir au moins une étape.")
+
+        if "duree_cible_sec" in story_arc:
+            target_sec = float(story_arc["duree_cible_sec"])
+        elif "duree_cible_minutes" in story_arc:
+            target_sec = float(story_arc["duree_cible_minutes"]) * 60.0
+        else:
+            target_sec = float(default_target_duration_sec)
+
+        etapes = []
+        for idx, step in enumerate(raw_steps, start=1):
+            etapes.append(
+                {
+                    "ordre": int(step.get("ordre", idx)),
+                    "nom_etape": str(step.get("nom_etape", f"Étape {idx}")),
+                    "objectif_narratif": str(step.get("objectif_narratif", "")),
+                    "criteres_selection": list(step.get("criteres_selection", [])),
+                    "part_duree_pct": float(step.get("part_duree_pct", 100.0 / len(raw_steps))),
+                }
+            )
+        etapes.sort(key=lambda item: item["ordre"])
+        return {
+            "arc_id": str(story_arc.get("arc_id", "custom")),
+            "titre_projet": str(story_arc.get("titre_projet", "Projet Vidéo")),
+            "duree_cible_sec": round(target_sec, 3),
+            "etapes": etapes,
+        }
+
+    beats = story_arc.get("beats") or []
+    if not beats:
+        raise StoryEngineError("Le modèle d'arc narratif ne contient aucun beat.")
+
+    total_weight = sum(float(b.get("weight", 0.0)) for b in beats) or float(len(beats))
+    etapes = []
+    for idx, beat in enumerate(beats, start=1):
+        weight = float(beat.get("weight", 1.0))
+        pct = round((weight / total_weight) * 100.0, 2)
+        etapes.append(
+            {
+                "ordre": idx,
+                "nom_etape": str(beat.get("label") or beat.get("role") or f"Étape {idx}"),
+                "objectif_narratif": str(beat.get("description") or story_arc.get("description") or ""),
+                "criteres_selection": [str(beat.get("role", "")), str(beat.get("label", ""))],
+                "part_duree_pct": pct,
+            }
+        )
+
+    return {
+        "arc_id": str(story_arc.get("id", "preset")),
+        "titre_projet": str(story_arc.get("name", "Projet Vidéo")),
+        "duree_cible_sec": round(float(default_target_duration_sec), 3),
+        "etapes": etapes,
+    }
+
+
+def create_segment_batches(
+    segments: list[dict[str, Any]],
+    *,
+    max_segments_per_batch: int = 120,
+    overlap_segments: int = 10,
+) -> list[list[dict[str, Any]]]:
+    """Découpe les segments en fenêtres glissantes avec chevauchement."""
+    if not segments:
+        return []
+    batch_size = max(1, int(max_segments_per_batch))
+    overlap = max(0, min(int(overlap_segments), batch_size - 1)) if batch_size > 1 else 0
+    step = max(1, batch_size - overlap)
+
+    batches: list[list[dict[str, Any]]] = []
+    start = 0
+    total = len(segments)
+    while start < total:
+        end = min(total, start + batch_size)
+        batches.append(segments[start:end])
+        if end >= total:
+            break
+        start += step
+    return batches
+
+
+def _score_batch_deterministically(
+    batch: list[dict[str, Any]],
+    etapes: list[dict[str, Any]],
+    *,
+    total_duration_sec: float,
+    min_clip_sec: float,
+    max_clip_sec: float,
+    silences: list[dict[str, float]] | None = None,
+    priority_keywords: list[str] | None = None,
+    visual_scenes: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Sélectionne et score des candidats de manière déterministe (sans LLM)."""
+    candidates: list[dict[str, Any]] = []
+    num_etapes = max(1, len(etapes))
+    duration_ref = max(1.0, total_duration_sec)
+    silence_ranges = [(float(s["start_sec"]), float(s["end_sec"])) for s in (silences or [])]
+    normalized_priority = [
+        _normalize_text(kw).strip() for kw in (priority_keywords or []) if _normalize_text(kw).strip()
+    ]
+
+    for seg in batch:
+        seg_id = int(seg["segment_id"])
+        start_sec = float(seg["start_sec"])
+        end_sec = float(seg["end_sec"])
+        seg_dur = max(0.0, end_sec - start_sec)
+        text = str(seg.get("text", "")).strip()
+        if not text:
+            continue
+
+        seg_tokens = _tokenize(text)
+        rel_pos = min(1.0, max(0.0, start_sec / duration_ref))
+
+        # Pénalité si le segment chevauche fortement une zone de silence détectée
+        silence_overlap = 0.0
+        for s_start, s_end in silence_ranges:
+            overlap = max(0.0, min(end_sec, s_end) - max(start_sec, s_start))
+            silence_overlap += overlap
+        silence_ratio = min(1.0, silence_overlap / max(0.001, seg_dur))
+
+        # Score de durée (préfère les clips dans [min_clip_sec, max_clip_sec])
+        if min_clip_sec <= seg_dur <= max_clip_sec:
+            dur_score = 1.0
+        elif seg_dur < min_clip_sec:
+            dur_score = max(0.2, seg_dur / max(0.1, min_clip_sec))
+        else:
+            dur_score = max(0.3, max_clip_sec / seg_dur)
+
+        best_etape: dict[str, Any] | None = None
+        best_score = -1.0
+
+        for idx, etape in enumerate(etapes):
+            criteria_text = " ".join(
+                [etape["nom_etape"], etape["objectif_narratif"], *etape["criteres_selection"]]
+            )
+            criteria_tokens = _tokenize(criteria_text)
+            overlap_count = len(seg_tokens & criteria_tokens)
+            keyword_score = min(1.0, overlap_count / max(1, min(4, len(criteria_tokens))))
+
+            expected_pos = (idx + 0.5) / num_etapes
+            position_score = max(0.0, 1.0 - abs(rel_pos - expected_pos) * 1.4)
+
+            richness_score = min(1.0, len(seg_tokens) / 12.0)
+            score = (
+                0.45 * keyword_score
+                + 0.25 * position_score
+                + 0.20 * dur_score
+                + 0.10 * richness_score
+            ) * (1.0 - 0.6 * silence_ratio)
+
+            if score > best_score:
+                best_score = score
+                best_etape = etape
+
+        if best_etape is not None:
+            norm_seg_text = _normalize_text(text)
+            matched_kw = [kw for kw in normalized_priority if kw in norm_seg_text]
+            if matched_kw:
+                best_score = min(1.0, best_score + 0.35)
+
+            # Fusion avec l'analyse visuelle si disponible
+            vis_score = None
+            if visual_scenes:
+                overlapping = [
+                    float(vs.get("visual_score", 0.7))
+                    for vs in visual_scenes
+                    if float(vs["end_sec"]) > start_sec and float(vs["start_sec"]) < end_sec
+                ]
+                if overlapping:
+                    vis_score = sum(overlapping) / len(overlapping)
+                    best_score = min(1.0, 0.82 * best_score + 0.18 * vis_score)
+
+            excerpt = text[:140] + ("..." if len(text) > 140 else "")
+            note = (
+                f"Moment clé ({', '.join(matched_kw)}) — '{best_etape['nom_etape']}'"
+                if matched_kw
+                else f"Sélection auto pour '{best_etape['nom_etape']}'"
+            )
+            candidates.append(
+                {
+                    "etape_ordre": best_etape["ordre"],
+                    "segment_ids": [seg_id],
+                    "score": round(best_score, 3),
+                    "visual_score": round(vis_score, 3) if vis_score is not None else None,
+                    "resume": excerpt,
+                    "note_montage": note,
+                    "matched_keywords": matched_kw,
+                }
+            )
+    return candidates
+
+
+def _build_broll_candidates(
+    visual_scenes: list[dict[str, Any]],
+    segments: list[dict[str, Any]],
+    etapes: list[dict[str, Any]],
+    *,
+    total_duration_sec: float,
+) -> list[dict[str, Any]]:
+    """Crée des candidats B-roll à partir des plans visuels muets de bonne qualité."""
+    if not visual_scenes or not etapes:
+        return []
+    duration_ref = max(1.0, total_duration_sec)
+    num_etapes = len(etapes)
+    broll: list[dict[str, Any]] = []
+
+    for scene in visual_scenes:
+        s_start = float(scene["start_sec"])
+        s_end = float(scene["end_sec"])
+        vis_score = float(scene.get("visual_score", 0.0))
+        if vis_score < 0.45 or (s_end - s_start) < 1.0:
+            continue
+
+        has_speech = any(
+            float(seg["end_sec"]) > s_start and float(seg["start_sec"]) < s_end
+            for seg in segments
+        )
+        if has_speech:
+            continue
+
+        rel_pos = min(0.999, max(0.0, s_start / duration_ref))
+        etape = etapes[min(num_etapes - 1, int(rel_pos * num_etapes))]
+        broll.append(
+            {
+                "etape_ordre": etape["ordre"],
+                "segment_ids": [],
+                "visual_scene_id": int(scene["scene_id"]),
+                "is_broll": True,
+                "score": round(min(0.85, vis_score * 0.8), 3),
+                "visual_score": round(vis_score, 3),
+                "resume": f"Plan visuel / B-roll #{scene['scene_id']} (netteté {scene.get('sharpness', 0)}, mouvement {scene.get('motion', 0)})",
+                "note_montage": f"[B-ROLL] Plan visuel muet pour '{etape['nom_etape']}'",
+                "matched_keywords": [],
+            }
+        )
+    return broll
+
+
+def _call_openai_compatible_llm(
+    payload: dict[str, Any],
+    llm_cfg: dict[str, Any],
+    api_key: str,
+) -> list[dict[str, Any]]:
+    """Appelle une API OpenAI-compatible pour scorer un lot de segments."""
+    model = str(llm_cfg.get("model", "gpt-4o-mini"))
+    temperature = float(llm_cfg.get("temperature", 0.2))
+    timeout_sec = int(llm_cfg.get("timeout_sec", 60))
+    base_url = str(llm_cfg.get("base_url", "https://api.openai.com/v1")).rstrip("/")
+
+    system_prompt = (
+        "Tu es un assistant de montage vidéo. À partir des étapes du fil rouge et d'un lot de "
+        "segments transcrits, retourne un JSON {\"selections\": [...]} où chaque élément contient "
+        "uniquement : etape_ordre (int), segment_ids (liste d'int existants et consécutifs), "
+        "score (float 0..1), resume (str), note_montage (str). N'invente jamais de segment_id."
+    )
+    body = json.dumps(
+        {
+            "model": model,
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ],
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        content = raw["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        selections = parsed.get("selections", [])
+        return selections if isinstance(selections, list) else []
+    except (urllib.error.URLError, KeyError, json.JSONDecodeError, TimeoutError) as exc:
+        raise StoryEngineError(f"Échec de l'appel LLM : {exc}") from exc
+
+
+def _split_contiguous_ids(valid_ids: list[int]) -> list[list[int]]:
+    """Découpe une liste d'IDs triés en sous-suites consécutives."""
+    if not valid_ids:
+        return []
+    groups: list[list[int]] = [[valid_ids[0]]]
+    for sid in valid_ids[1:]:
+        if sid == groups[-1][-1] + 1:
+            groups[-1].append(sid)
+        else:
+            groups.append([sid])
+    return groups
+
+
+def _validate_and_materialize_candidates(
+    raw_candidates: list[dict[str, Any]],
+    seg_by_id: dict[int, dict[str, Any]],
+    etape_by_ordre: dict[int, dict[str, Any]],
+    scene_by_id: dict[int, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Garde-fou anti-hallucination : valide les segment_ids / visual_scene_id et timecodes exacts."""
+    materialized: list[dict[str, Any]] = []
+
+    for cand in raw_candidates:
+        ordre = int(cand.get("etape_ordre", -1))
+        if ordre not in etape_by_ordre:
+            continue
+        etape = etape_by_ordre[ordre]
+
+        if cand.get("is_broll") and scene_by_id:
+            v_id = int(cand.get("visual_scene_id", -1))
+            if v_id not in scene_by_id:
+                continue
+            scene = scene_by_id[v_id]
+            materialized.append(
+                {
+                    "etape_ordre": ordre,
+                    "nom_etape": etape["nom_etape"],
+                    "segment_ids": [],
+                    "visual_scene_id": v_id,
+                    "is_broll": True,
+                    "start_sec": float(scene["start_sec"]),
+                    "end_sec": float(scene["end_sec"]),
+                    "start_tc": str(scene["start_tc"]),
+                    "end_tc": str(scene["end_tc"]),
+                    "duree_sec": float(scene["duree_sec"]),
+                    "score": round(min(1.0, max(0.0, float(cand.get("score", 0.5)))), 3),
+                    "visual_score": cand.get("visual_score"),
+                    "resume": str(cand.get("resume") or "").strip(),
+                    "note_montage": str(cand.get("note_montage") or "").strip(),
+                    "matched_keywords": [],
+                }
+            )
+            continue
+
+        raw_ids = cand.get("segment_ids") or []
+        valid_ids = sorted({int(sid) for sid in raw_ids if int(sid) in seg_by_id})
+        if not valid_ids:
+            continue
+
+        for contiguous_group in _split_contiguous_ids(valid_ids):
+            first_seg = seg_by_id[contiguous_group[0]]
+            last_seg = seg_by_id[contiguous_group[-1]]
+            start_sec = float(first_seg["start_sec"])
+            end_sec = float(last_seg["end_sec"])
+            if end_sec <= start_sec:
+                continue
+
+            materialized.append(
+                {
+                    "etape_ordre": ordre,
+                    "nom_etape": etape["nom_etape"],
+                    "segment_ids": contiguous_group,
+                    "is_broll": False,
+                    "start_sec": start_sec,
+                    "end_sec": end_sec,
+                    "start_tc": str(first_seg["start_tc"]),
+                    "end_tc": str(last_seg["end_tc"]),
+                    "duree_sec": round(end_sec - start_sec, 3),
+                    "score": round(min(1.0, max(0.0, float(cand.get("score", 0.5)))), 3),
+                    "visual_score": cand.get("visual_score"),
+                    "resume": str(cand.get("resume") or first_seg.get("text", "")).strip(),
+                    "note_montage": str(cand.get("note_montage") or "").strip(),
+                    "matched_keywords": list(cand.get("matched_keywords") or []),
+                }
+            )
+    return materialized
+
+
+def _assemble_timeline(
+    candidates: list[dict[str, Any]],
+    etapes: list[dict[str, Any]],
+    target_duration_sec: float,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Sélectionne les meilleurs plans sans doublons et génère les alertes."""
+    total_pct = sum(float(e["part_duree_pct"]) for e in etapes) or 100.0
+    used_segment_ids: set[int] = set()
+    selected_plans: list[dict[str, Any]] = []
+    alertes: list[str] = []
+
+    for etape in etapes:
+        ordre = etape["ordre"]
+        budget_sec = target_duration_sec * (float(etape["part_duree_pct"]) / total_pct)
+
+        stage_candidates = [c for c in candidates if c["etape_ordre"] == ordre]
+        stage_candidates.sort(key=lambda item: (-item["score"], item["start_sec"]))
+
+        stage_duration = 0.0
+        stage_plans: list[dict[str, Any]] = []
+
+        for cand in stage_candidates:
+            if any(sid in used_segment_ids for sid in cand["segment_ids"]):
+                continue
+            if stage_plans and stage_duration + cand["duree_sec"] > budget_sec * 1.25:
+                continue
+
+            stage_plans.append(cand)
+            stage_duration += cand["duree_sec"]
+            used_segment_ids.update(cand["segment_ids"])
+
+            if stage_duration >= budget_sec:
+                break
+
+        stage_plans.sort(key=lambda item: item["start_sec"])
+        selected_plans.extend(stage_plans)
+
+        if not stage_plans:
+            alertes.append(
+                f"Étape '{etape['nom_etape']}' (ordre {ordre}) absente : aucun segment pertinent trouvé."
+            )
+        elif budget_sec > 0 and stage_duration < budget_sec * 0.5:
+            alertes.append(
+                f"Étape '{etape['nom_etape']}' (ordre {ordre}) sous-représentée "
+                f"({round(stage_duration, 1)}s sélectionnées / {round(budget_sec, 1)}s cibles)."
+            )
+
+    selected_plans.sort(key=lambda item: (item["etape_ordre"], item["start_sec"]))
+    for idx, plan in enumerate(selected_plans, start=1):
+        plan["plan_index"] = idx
+
+    return selected_plans, alertes
+
+
+def _format_yt_timecode(seconds: float) -> str:
+    total_secs = max(0, int(seconds))
+    hours, rem = divmod(total_secs, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hours}:{mins:02d}:{secs:02d}" if hours > 0 else f"{mins:02d}:{secs:02d}"
+
+
+def generate_youtube_chapters(skeleton: dict[str, Any]) -> dict[str, Any]:
+    """Génère un bloc chapitres horodatés + résumé prêt pour YouTube depuis ``story_skeleton``."""
+    titre = str(skeleton.get("titre_projet") or "Vidéo").strip()
+    plans = skeleton.get("plans") or []
+    chapters: list[dict[str, str]] = []
+    seen_labels: set[str] = set()
+    rec_cursor_sec = 0.0
+
+    for plan in plans:
+        label = str(plan.get("nom_etape") or f"Chapitre {plan.get('plan_index', 1)}").strip()
+        if label not in seen_labels:
+            seen_labels.add(label)
+            tc = "00:00" if not chapters else _format_yt_timecode(rec_cursor_sec)
+            chapters.append({"timecode": tc, "label": label})
+        rec_cursor_sec += float(plan.get("duree_sec", 0.0))
+
+    if not chapters:
+        chapters = [{"timecode": "00:00", "label": titre}]
+
+    highlights = [
+        str(p.get("resume", "")).strip()
+        for p in plans[:3]
+        if str(p.get("resume", "")).strip()
+    ]
+    summary = " ".join(highlights)[:360] if highlights else f"Montage structuré : {titre}."
+    chapters_lines = "\n".join(f"{c['timecode']} {c['label']}" for c in chapters)
+    formatted_text = (
+        f"Titre suggéré : {titre}\n\n"
+        f"Résumé :\n{summary}\n\n"
+        f"Chapitres :\n{chapters_lines}\n"
+    )
+    return {
+        "suggested_title": titre,
+        "summary": summary,
+        "chapters": chapters,
+        "formatted_text": formatted_text,
+    }
+
+
+def build_story_skeleton(
+    project_dir: str | Path,
+    config: dict[str, Any],
+    *,
+    story_arc: dict[str, Any] | None = None,
+    arc_id: str | None = None,
+    priority_keywords: list[str] | None = None,
+    include_broll: bool = True,
+    llm_client: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Construit ``story_skeleton.json`` depuis ``transcript_index.json`` et met à jour l'état."""
+    project_path = Path(project_dir)
+    index_path = project_path / TRANSCRIPT_INDEX_FILENAME
+    if not index_path.is_file():
+        raise FileNotFoundError(f"Index de transcription introuvable : {index_path}")
+
+    with index_path.open("r", encoding="utf-8") as handle:
+        transcript_data = json.load(handle)
+
+    segments = transcript_data.get("segments") or []
+    if not segments:
+        raise StoryEngineError(f"Aucun segment dans {index_path}.")
+
+    silences: list[dict[str, float]] = []
+    audio_analysis_path = project_path / AUDIO_ANALYSIS_FILENAME
+    if audio_analysis_path.is_file():
+        with audio_analysis_path.open("r", encoding="utf-8") as handle:
+            silences = json.load(handle).get("silences") or []
+
+    visual_scenes: list[dict[str, Any]] = []
+    visual_index_path = project_path / VISUAL_INDEX_FILENAME
+    if visual_index_path.is_file():
+        with visual_index_path.open("r", encoding="utf-8") as handle:
+            visual_scenes = json.load(handle).get("scenes") or []
+
+    se_cfg = config.get("story_engine", {})
+    default_target_sec = float(se_cfg.get("target_duration_sec", 180.0))
+    if story_arc is None:
+        templates_path = Path(se_cfg.get("templates_path", "templates/story_arcs.json"))
+        if not templates_path.is_absolute() and not templates_path.is_file():
+            candidate = project_path.parent.parent / templates_path
+            if candidate.is_file():
+                templates_path = candidate
+        chosen_arc_id = arc_id or str(se_cfg.get("default_arc", "documentary_classic"))
+        story_arc = load_story_arc_preset(templates_path, chosen_arc_id)
+
+    normalized_arc = normalize_story_arc(
+        story_arc, default_target_duration_sec=default_target_sec
+    )
+    etapes = normalized_arc["etapes"]
+
+    max_per_batch = int(se_cfg.get("max_segments_per_batch", 120))
+    overlap = int(se_cfg.get("batch_overlap_segments", 10))
+    min_clip_sec = float(se_cfg.get("min_clip_duration_sec", 2.0))
+    max_clip_sec = float(se_cfg.get("max_clip_duration_sec", 20.0))
+
+    batches = create_segment_batches(
+        segments,
+        max_segments_per_batch=max_per_batch,
+        overlap_segments=overlap,
+    )
+
+    llm_cfg = config.get("llm", {})
+    api_key_env = str(llm_cfg.get("api_key_env", "OPENAI_API_KEY"))
+    api_key = os.environ.get(api_key_env, "").strip()
+    total_duration_sec = max((float(s["end_sec"]) for s in segments), default=0.0)
+
+    raw_candidates: list[dict[str, Any]] = []
+    mode = "deterministic"
+
+    kw_list = [k.strip() for k in (priority_keywords or []) if k.strip()]
+
+    if llm_client is not None:
+        mode = "llm"
+        for batch_idx, batch in enumerate(batches, start=1):
+            payload = {
+                "batch_index": batch_idx,
+                "total_batches": len(batches),
+                "etapes": etapes,
+                "priority_keywords": kw_list,
+                "segments": batch,
+            }
+            raw_candidates.extend(llm_client(payload))
+    elif api_key:
+        mode = "llm"
+        for batch_idx, batch in enumerate(batches, start=1):
+            payload = {
+                "batch_index": batch_idx,
+                "total_batches": len(batches),
+                "etapes": etapes,
+                "priority_keywords": kw_list,
+                "segments": batch,
+            }
+            raw_candidates.extend(_call_openai_compatible_llm(payload, llm_cfg, api_key))
+    else:
+        for batch in batches:
+            raw_candidates.extend(
+                _score_batch_deterministically(
+                    batch,
+                    etapes,
+                    total_duration_sec=total_duration_sec,
+                    min_clip_sec=min_clip_sec,
+                    max_clip_sec=max_clip_sec,
+                    silences=silences,
+                    priority_keywords=kw_list,
+                    visual_scenes=visual_scenes,
+                )
+            )
+
+    if include_broll and visual_scenes:
+        raw_candidates.extend(
+            _build_broll_candidates(
+                visual_scenes,
+                segments,
+                etapes,
+                total_duration_sec=total_duration_sec,
+            )
+        )
+
+    seg_by_id = {int(s["segment_id"]): s for s in segments}
+    etape_by_ordre = {int(e["ordre"]): e for e in etapes}
+    scene_by_id = {int(vs["scene_id"]): vs for vs in visual_scenes}
+    valid_candidates = _validate_and_materialize_candidates(
+        raw_candidates, seg_by_id, etape_by_ordre, scene_by_id=scene_by_id
+    )
+
+    plans, alertes = _assemble_timeline(
+        valid_candidates, etapes, normalized_arc["duree_cible_sec"]
+    )
+    selected_duration = round(sum(float(p["duree_sec"]) for p in plans), 3)
+    state = load_project_state(project_path)
+
+    skeleton = {
+        "project_id": state.get("project_id", project_path.name),
+        "titre_projet": normalized_arc["titre_projet"],
+        "arc_id": normalized_arc["arc_id"],
+        "mode": mode,
+        "priority_keywords": kw_list,
+        "batch_count": len(batches),
+        "duree_cible_sec": normalized_arc["duree_cible_sec"],
+        "duree_selectionnee_sec": selected_duration,
+        "plan_count": len(plans),
+        "etapes": etapes,
+        "plans": plans,
+        "alertes": alertes,
+    }
+    skeleton["youtube"] = generate_youtube_chapters(skeleton)
+
+    skeleton_path = project_path / STORY_SKELETON_FILENAME
+    atomic_write_json(skeleton_path, skeleton)
+
+    update_project_state(
+        project_path,
+        steps_patch={"story_structured": True},
+        section_updates={
+            "story_engine": {
+                "story_skeleton_path": str(skeleton_path.resolve()),
+                "arc_id": normalized_arc["arc_id"],
+                "mode": mode,
+                "plan_count": len(plans),
+                "duree_selectionnee_sec": selected_duration,
+                "alertes_count": len(alertes),
+            }
+        },
+    )
+    return skeleton

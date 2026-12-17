@@ -1,0 +1,38 @@
+{
+  "version": "1.0",
+  "arcs": [
+    {
+      "id": "documentary_classic",
+      "name": "Documentaire classique",
+      "description": "Structure narrative en trois actes adaptée aux sujets documentaires et reportages.",
+      "beats": [
+        { "role": "hook", "label": "Accroche", "weight": 0.10 },
+        { "role": "context", "label": "Mise en contexte", "weight": 0.20 },
+        { "role": "rising_action", "label": "Développement / Enjeux", "weight": 0.35 },
+        { "role": "climax", "label": "Point culminant / Révélation", "weight": 0.20 },
+        { "role": "resolution", "label": "Conclusion / Ouverture", "weight": 0.15 }
+      ]
+    },
+    {
+      "id": "interview_portrait",
+      "name": "Portrait / Interview",
+      "description": "Format centré sur la parole d'un intervenant avec progression thématique.",
+      "beats": [
+        { "role": "intro", "label": "Présentation", "weight": 0.15 },
+        { "role": "origin", "label": "Parcours / Déclic", "weight": 0.25 },
+        { "role": "core_message", "label": "Cœur du propos", "weight": 0.40 },
+        { "role": "takeaway", "label": "Message clé final", "weight": 0.20 }
+      ]
+    },
+    {
+      "id": "event_recap",
+      "name": "Récapitulatif événementiel",
+      "description": "Montage dynamique rythmé par les temps forts chronologiques.",
+      "beats": [
+        { "role": "teaser", "label": "Ouverture dynamique", "weight": 0.15 },
+        { "role": "highlights", "label": "Temps forts", "weight": 0.65 },
+        { "role": "outro", "label": "Clôture", "weight": 0.20 }
+      ]
+    }
+  ]
+}

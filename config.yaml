@@ -1,0 +1,55 @@
+app:
+  name: "DeRushLab"
+  version: "0.2.3"
+  work_dir: "./projects"
+  output_dir: "./exports"
+  ffmpeg_path: "C:\\Users\\torsi\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.1-full_build\\bin"
+
+ingest:
+  supported_extensions:
+    - ".mp4"
+    - ".mkv"
+    - ".mov"
+    - ".avi"
+    - ".webm"
+    - ".mxf"
+  recursive: true
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  format: "wav"
+  detect_silences_enabled: false
+  silence_noise_db: -35.0
+  silence_min_duration_sec: 1.5
+
+transcription:
+  model_size: "medium"
+  device: "auto"
+  compute_type: "auto"
+  language: "fr"
+  vad_filter: false
+  diarization_enabled: false
+  chunk_length_sec: 30
+
+story_engine:
+  templates_path: "templates/story_arcs.json"
+  default_arc: "documentary_classic"
+  target_duration_sec: 180
+  min_clip_duration_sec: 2.0
+  max_clip_duration_sec: 20.0
+  max_segments_per_batch: 120
+  batch_overlap_segments: 10
+
+llm:
+  provider: "openai"
+  model: "gpt-4o-mini"
+  api_key_env: "OPENAI_API_KEY"
+  temperature: 0.2
+  timeout_sec: 60
+
+export:
+  output_dir: "./exports"
+  default_format: "fcpxml"
+  default_fps: 25
+  fps: 25
