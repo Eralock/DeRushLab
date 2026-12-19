@@ -816,6 +816,7 @@ def build_story_skeleton(
     priority_keywords: list[str] | None = None,
     include_broll: bool = True,
     llm_client: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    progress_callback: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Construit ``story_skeleton.json`` depuis ``transcript_index.json`` et met à jour l'état."""
     project_path = Path(project_dir)
@@ -880,7 +881,11 @@ def build_story_skeleton(
 
     if llm_client is not None:
         mode = "llm"
+        total_b = max(1, len(batches))
         for batch_idx, batch in enumerate(batches, start=1):
+            if progress_callback:
+                pct = int(((batch_idx - 1) / total_b) * 95)
+                progress_callback(pct, f"lot {batch_idx}/{total_b}")
             payload = {
                 "batch_index": batch_idx,
                 "total_batches": len(batches),
@@ -889,9 +894,16 @@ def build_story_skeleton(
                 "segments": batch,
             }
             raw_candidates.extend(llm_client(payload))
+            if progress_callback:
+                pct = int((batch_idx / total_b) * 95)
+                progress_callback(pct, f"lot {batch_idx}/{total_b}")
     elif api_key:
         mode = "llm"
+        total_b = max(1, len(batches))
         for batch_idx, batch in enumerate(batches, start=1):
+            if progress_callback:
+                pct = int(((batch_idx - 1) / total_b) * 95)
+                progress_callback(pct, f"lot {batch_idx}/{total_b}")
             payload = {
                 "batch_index": batch_idx,
                 "total_batches": len(batches),
@@ -900,8 +912,15 @@ def build_story_skeleton(
                 "segments": batch,
             }
             raw_candidates.extend(_call_openai_compatible_llm(payload, llm_cfg, api_key))
+            if progress_callback:
+                pct = int((batch_idx / total_b) * 95)
+                progress_callback(pct, f"lot {batch_idx}/{total_b}")
     else:
-        for batch in batches:
+        total_b = max(1, len(batches))
+        for batch_idx, batch in enumerate(batches, start=1):
+            if progress_callback:
+                pct = int((batch_idx / total_b) * 95)
+                progress_callback(pct, f"lot {batch_idx}/{total_b}")
             raw_candidates.extend(
                 _score_batch_deterministically(
                     batch,
@@ -984,6 +1003,7 @@ def build_multi_project_story_skeleton(
     priority_keywords: list[str] | None = None,
     include_broll: bool = True,
     llm_client: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    progress_callback: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Construit un ``story_skeleton.json`` unique couvrant l'ensemble des rushs fournis."""
     dirs = [Path(p) for p in project_dirs if p]
@@ -998,6 +1018,7 @@ def build_multi_project_story_skeleton(
             priority_keywords=priority_keywords,
             include_broll=include_broll,
             llm_client=llm_client,
+            progress_callback=progress_callback,
         )
 
     out_project_path = Path(output_project_dir) if output_project_dir else dirs[-1]
@@ -1099,7 +1120,11 @@ def build_multi_project_story_skeleton(
 
     if llm_client is not None:
         mode = "llm"
+        total_b = max(1, len(batches))
         for batch_idx, batch in enumerate(batches, start=1):
+            if progress_callback:
+                pct = int(((batch_idx - 1) / total_b) * 95)
+                progress_callback(pct, f"lot {batch_idx}/{total_b}")
             payload = {
                 "batch_index": batch_idx,
                 "total_batches": len(batches),
@@ -1108,9 +1133,16 @@ def build_multi_project_story_skeleton(
                 "segments": batch,
             }
             raw_candidates.extend(llm_client(payload))
+            if progress_callback:
+                pct = int((batch_idx / total_b) * 95)
+                progress_callback(pct, f"lot {batch_idx}/{total_b}")
     elif api_key:
         mode = "llm"
+        total_b = max(1, len(batches))
         for batch_idx, batch in enumerate(batches, start=1):
+            if progress_callback:
+                pct = int(((batch_idx - 1) / total_b) * 95)
+                progress_callback(pct, f"lot {batch_idx}/{total_b}")
             payload = {
                 "batch_index": batch_idx,
                 "total_batches": len(batches),
@@ -1119,9 +1151,16 @@ def build_multi_project_story_skeleton(
                 "segments": batch,
             }
             raw_candidates.extend(_call_openai_compatible_llm(payload, llm_cfg, api_key))
+            if progress_callback:
+                pct = int((batch_idx / total_b) * 95)
+                progress_callback(pct, f"lot {batch_idx}/{total_b}")
     else:
         # Score déterministe par rush pour préserver les ratios début/milieu/fin de chaque vidéo
-        for src_meta in source_projects_meta:
+        total_src = max(1, len(source_projects_meta))
+        for src_idx, src_meta in enumerate(source_projects_meta, start=1):
+            if progress_callback:
+                pct = int(((src_idx - 1) / total_src) * 95)
+                progress_callback(pct, f"rush {src_idx}/{total_src}")
             pid = src_meta["project_id"]
             p_segs = [s for s in combined_segments if s.get("source_project_id") == pid]
             if not p_segs:

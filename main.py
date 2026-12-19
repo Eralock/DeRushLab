@@ -694,6 +694,7 @@ class StoryWorker(QThread):
     """Worker asynchrone : structuration narrative via ``story_engine.py``."""
 
     log = Signal(str)
+    progress = Signal(int, str)
     finished_ok = Signal(dict)
     failed = Signal(str)
 
@@ -733,6 +734,7 @@ class StoryWorker(QThread):
                     story_arc=self.story_arc,
                     priority_keywords=self.priority_keywords,
                     include_broll=self.include_broll,
+                    progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
                 )
             else:
                 self.log.emit("[StoryEngine] Génération du squelette de pré-montage...")
@@ -742,7 +744,9 @@ class StoryWorker(QThread):
                     story_arc=self.story_arc,
                     priority_keywords=self.priority_keywords,
                     include_broll=self.include_broll,
+                    progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
                 )
+            self.progress.emit(100, "terminé")
             self.log.emit(
                 f"[StoryEngine] Squelette prêt ({skeleton.get('plan_count', 0)} plans, "
                 f"mode={skeleton.get('mode', '')})."
@@ -1487,6 +1491,13 @@ class MainWindow(QMainWindow):
         btn_steps_row.addWidget(self.chk_force_deterministic)
         card_layout.addLayout(btn_steps_row)
 
+        self.progress_story = QProgressBar()
+        self.progress_story.setRange(0, 100)
+        self.progress_story.setValue(0)
+        self.progress_story.setFormat("Squelette : %p%")
+        self.progress_story.setVisible(False)
+        card_layout.addWidget(self.progress_story)
+
         self.btn_generate_skeleton = QPushButton("Générer le squelette de pré-montage")
         self.btn_generate_skeleton.setObjectName("PrimaryButton")
         self.btn_generate_skeleton.clicked.connect(self._on_generate_skeleton)
@@ -2003,6 +2014,9 @@ class MainWindow(QMainWindow):
         self.btn_run_derush.setEnabled(True)
         self._reset_pause_button()
         self.btn_generate_skeleton.setEnabled(True)
+        self.btn_generate_skeleton.setText("Générer le squelette de pré-montage")
+        if hasattr(self, "progress_story"):
+            self.progress_story.setVisible(False)
         self.lbl_current_action.setText("Erreur.")
         self._append_log(f"[ERREUR] {err_msg}")
         QMessageBox.critical(self, "Erreur", err_msg)
@@ -2641,7 +2655,11 @@ class MainWindow(QMainWindow):
             )
 
         self.btn_generate_skeleton.setEnabled(False)
-        self._set_badge(self.lbl_status_story, "Squelette", "En cours")
+        self.btn_generate_skeleton.setText("Génération en cours... 0%")
+        self.progress_story.setValue(0)
+        self.progress_story.setFormat("Squelette : %p%")
+        self.progress_story.setVisible(True)
+        self._set_badge(self.lbl_status_story, "Squelette", "0%")
         target_dirs = (
             [str(p) for p in self.batch_project_dirs if p.is_dir()]
             if len(self.batch_project_dirs) > 1
@@ -2657,13 +2675,24 @@ class MainWindow(QMainWindow):
             project_dirs=target_dirs,
         )
         worker.log.connect(self._append_log)
+        worker.progress.connect(self._on_story_progress)
         worker.finished_ok.connect(self._on_story_finished)
         worker.failed.connect(self._on_worker_failed)
         self._active_worker = worker
         worker.start()
 
+    def _on_story_progress(self, pct: int, detail: str) -> None:
+        clamped = max(0, min(100, int(pct)))
+        self.progress_story.setValue(clamped)
+        self.progress_story.setFormat(f"Squelette : {clamped}% ({detail})")
+        self.btn_generate_skeleton.setText(f"Génération en cours... {clamped}% ({detail})")
+        self._set_badge(self.lbl_status_story, "Squelette", f"{clamped}%")
+
     def _on_story_finished(self, skeleton: dict[str, Any]) -> None:
         self.btn_generate_skeleton.setEnabled(True)
+        self.btn_generate_skeleton.setText("Générer le squelette de pré-montage")
+        self.progress_story.setValue(100)
+        self.progress_story.setVisible(False)
         self._set_badge(self.lbl_status_story, "Squelette", "OK")
         self.current_skeleton = skeleton
         self._populate_skeleton_tab(skeleton)

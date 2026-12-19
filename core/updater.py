@@ -185,6 +185,10 @@ def launch_installer(installer_path: Path) -> None:
 
 
 RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.13": [
+        "Ajout d'une barre de progression et d'un pourcentage en direct pendant la génération du squelette (lot i/N).",
+        "Affichage du pourcentage aussi sur le bouton de génération et dans le badge Squelette de la barre latérale.",
+    ],
     "0.2.12": [
         "Liste des modèles Gemini filtrée strictement sur les 3 meilleurs modèles texte stables (gemini-2.5-flash, gemini-2.5-flash-lite, gemini-2.5-pro).",
         "Correction des timeouts LLM : prompt allégé (~3x plus rapide), timeout porté à 120s et nouvelle tentative automatique.",
