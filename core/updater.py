@@ -185,6 +185,12 @@ def launch_installer(installer_path: Path) -> None:
 
 
 RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.8": [
+        "Dossier d'export par défaut déplacé vers Documents\\DeRushLab\\exports (plus visible que le dossier d'installation).",
+        "Vérification automatique que chaque fichier exporté existe et n'est pas vide avant d'afficher « Export terminé ».",
+        "Ajout du bouton « Ouvrir le dossier » dans la popup de fin d'export et à côté des boutons d'export.",
+        "Nettoyage interne des workers en arrière-plan.",
+    ],
     "0.2.7": [
         "Message automatique « Mise à jour réussie » affiché après chaque mise à jour avec la liste des ajouts et correctifs.",
         "Ajout de 3 tailles de police dans la barre latérale (Petite / Normale / Grande), mémorisées entre les sessions.",

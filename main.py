@@ -672,54 +672,6 @@ class DerushWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class UpdateCheckWorker(QThread):
-    """Worker asynchrone : vérifie la dernière release sur GitHub."""
-
-    finished_ok = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, current_version: str, repo: str = GITHUB_REPO) -> None:
-        super().__init__()
-        self.current_version = current_version
-        self.repo = repo
-
-    def run(self) -> None:
-        try:
-            info = check_latest_release(self.current_version, repo=self.repo)
-            self.finished_ok.emit(info)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class UpdateDownloadWorker(QThread):
-    """Worker asynchrone : télécharge l'installateur de mise à jour depuis GitHub."""
-
-    progress = Signal(int, int)
-    finished_ok = Signal(str)
-    failed = Signal(str)
-
-    def __init__(self, url: str, filename: str) -> None:
-        super().__init__()
-        self.url = url
-        self.filename = filename
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
-
-    def run(self) -> None:
-        try:
-            path = download_update_installer(
-                self.url,
-                self.filename,
-                progress_callback=lambda done, total: self.progress.emit(done, total),
-                cancel_event=self.cancel_event,
-            )
-            self.finished_ok.emit(str(path))
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
 class StoryWorker(QThread):
     """Worker asynchrone : structuration narrative via ``story_engine.py``."""
 
@@ -780,54 +732,6 @@ class StoryWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class UpdateCheckWorker(QThread):
-    """Worker asynchrone : vérifie la dernière release sur GitHub."""
-
-    finished_ok = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, current_version: str, repo: str = GITHUB_REPO) -> None:
-        super().__init__()
-        self.current_version = current_version
-        self.repo = repo
-
-    def run(self) -> None:
-        try:
-            info = check_latest_release(self.current_version, repo=self.repo)
-            self.finished_ok.emit(info)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class UpdateDownloadWorker(QThread):
-    """Worker asynchrone : télécharge l'installateur de mise à jour depuis GitHub."""
-
-    progress = Signal(int, int)
-    finished_ok = Signal(str)
-    failed = Signal(str)
-
-    def __init__(self, url: str, filename: str) -> None:
-        super().__init__()
-        self.url = url
-        self.filename = filename
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
-
-    def run(self) -> None:
-        try:
-            path = download_update_installer(
-                self.url,
-                self.filename,
-                progress_callback=lambda done, total: self.progress.emit(done, total),
-                cancel_event=self.cancel_event,
-            )
-            self.finished_ok.emit(str(path))
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
 class ExportWorker(QThread):
     """Worker asynchrone : génération des exports (JSON, MD, EDL, XML, SRT, VTT, Jump Cut)."""
 
@@ -861,56 +765,15 @@ class ExportWorker(QThread):
                 jump_cut_min_silence_sec=self.jump_cut_min_silence_sec,
                 jump_cut_noise_db=self.jump_cut_noise_db,
             )
-            result = {fmt: str(path) for fmt, path in exported.items()}
-            self.finished_ok.emit(result)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class UpdateCheckWorker(QThread):
-    """Worker asynchrone : vérifie la dernière release sur GitHub."""
-
-    finished_ok = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, current_version: str, repo: str = GITHUB_REPO) -> None:
-        super().__init__()
-        self.current_version = current_version
-        self.repo = repo
-
-    def run(self) -> None:
-        try:
-            info = check_latest_release(self.current_version, repo=self.repo)
-            self.finished_ok.emit(info)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class UpdateDownloadWorker(QThread):
-    """Worker asynchrone : télécharge l'installateur de mise à jour depuis GitHub."""
-
-    progress = Signal(int, int)
-    finished_ok = Signal(str)
-    failed = Signal(str)
-
-    def __init__(self, url: str, filename: str) -> None:
-        super().__init__()
-        self.url = url
-        self.filename = filename
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
-
-    def run(self) -> None:
-        try:
-            path = download_update_installer(
-                self.url,
-                self.filename,
-                progress_callback=lambda done, total: self.progress.emit(done, total),
-                cancel_event=self.cancel_event,
-            )
-            self.finished_ok.emit(str(path))
+            verified: dict[str, str] = {}
+            for fmt, path in exported.items():
+                p = Path(path)
+                if not p.is_file() or p.stat().st_size == 0:
+                    raise RuntimeError(
+                        f"Export {fmt.upper()} introuvable ou vide après génération : {p}"
+                    )
+                verified[fmt] = str(p.resolve())
+            self.finished_ok.emit(verified)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -939,54 +802,6 @@ class CudaInstallWorker(QThread):
                 progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
             )
             self.finished_ok.emit(len(dlls))
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class UpdateCheckWorker(QThread):
-    """Worker asynchrone : vérifie la dernière release sur GitHub."""
-
-    finished_ok = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, current_version: str, repo: str = GITHUB_REPO) -> None:
-        super().__init__()
-        self.current_version = current_version
-        self.repo = repo
-
-    def run(self) -> None:
-        try:
-            info = check_latest_release(self.current_version, repo=self.repo)
-            self.finished_ok.emit(info)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class UpdateDownloadWorker(QThread):
-    """Worker asynchrone : télécharge l'installateur de mise à jour depuis GitHub."""
-
-    progress = Signal(int, int)
-    finished_ok = Signal(str)
-    failed = Signal(str)
-
-    def __init__(self, url: str, filename: str) -> None:
-        super().__init__()
-        self.url = url
-        self.filename = filename
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
-
-    def run(self) -> None:
-        try:
-            path = download_update_installer(
-                self.url,
-                self.filename,
-                progress_callback=lambda done, total: self.progress.emit(done, total),
-                cancel_event=self.cancel_event,
-            )
-            self.finished_ok.emit(str(path))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -1719,6 +1534,9 @@ class MainWindow(QMainWindow):
                 btn.setObjectName("PrimaryButton")
             btn.clicked.connect(lambda _checked=False, f=fmt_key: self._on_export(f))
             export_row.addWidget(btn)
+        btn_open_exports = QPushButton("Ouvrir dossier")
+        btn_open_exports.clicked.connect(self._on_open_exports_dir)
+        export_row.addWidget(btn_open_exports)
         plans_layout.addLayout(export_row)
 
         self.lbl_export_result = QLabel("Aucun export généré.")
@@ -2750,21 +2568,38 @@ class MainWindow(QMainWindow):
             return
         self._launch_media_preview(float(plans[row]["start_sec"]))
 
+    def _resolve_export_output_dir(self, cfg: dict[str, Any] | None = None) -> Path:
+        data = cfg if cfg is not None else self.config
+        raw_out = Path(data.get("export", {}).get("output_dir", "./exports"))
+        if raw_out.is_absolute():
+            return raw_out
+        if getattr(sys, "frozen", False):
+            return Path.home() / "Documents" / "DeRushLab" / "exports"
+        return (APP_DIR / raw_out).resolve()
+
+    def _on_open_exports_dir(self) -> None:
+        target = self._resolve_export_output_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
     def _on_export(self, formats: tuple[str, ...]) -> None:
         if not self.current_project_dir:
             QMessageBox.warning(self, "Projet requis", "Ouvrez ou générez d'abord un projet.")
             return
         cfg = copy.deepcopy(self.config)
-        raw_out = Path(cfg.get("export", {}).get("output_dir", "./exports"))
-        if not raw_out.is_absolute():
-            cfg.setdefault("export", {})["output_dir"] = str(APP_DIR / raw_out)
+        out_dir = self._resolve_export_output_dir(cfg)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg.setdefault("export", {})["output_dir"] = str(out_dir)
 
         # Export direct SRT/VTT sans nécessiter de squelette
         if set(formats).issubset({"srt", "vtt"}):
             try:
                 res: dict[str, str] = {}
                 for fmt in formats:
-                    res[fmt] = str(export_subtitles(self.current_project_dir, cfg, fmt=fmt))
+                    p = Path(export_subtitles(self.current_project_dir, cfg, fmt=fmt))
+                    if not p.is_file() or p.stat().st_size == 0:
+                        raise RuntimeError(f"Export {fmt.upper()} introuvable ou vide : {p}")
+                    res[fmt] = str(p.resolve())
                 self._on_export_finished(res)
             except Exception as exc:
                 self._on_worker_failed(str(exc))
@@ -2786,7 +2621,17 @@ class MainWindow(QMainWindow):
     def _on_export_finished(self, result: dict[str, str]) -> None:
         lines = [f"{fmt.upper()} : {path}" for fmt, path in result.items()]
         self.lbl_export_result.setText("\n".join(lines))
-        QMessageBox.information(self, "Export terminé", "\n".join(lines))
+        first_path = next(iter(result.values()), "")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("Export terminé")
+        box.setText("\n".join(lines))
+        btn_open = box.addButton("Ouvrir le dossier", QMessageBox.ActionRole)
+        box.addButton("OK", QMessageBox.AcceptRole)
+        box.exec()
+        if box.clickedButton() == btn_open and first_path:
+            folder = Path(first_path).parent
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
 
     def _on_font_size_changed(self) -> None:
