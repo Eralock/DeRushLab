@@ -73,7 +73,7 @@ class TestStoryLLM(unittest.TestCase):
             ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
         )
 
-        # Réponse mockée Gemini avec modèles parasites (audio, imagen, embedding, tts, etc.) + cap max 6
+        # Réponse mockée Gemini avec modèles parasites (preview, latest, audio, imagen, etc.) + cap max 3
         fake = _FakeResp(
             {
                 "data": [
@@ -83,24 +83,32 @@ class TestStoryLLM(unittest.TestCase):
                     {"id": "models/gemini-2.5-flash-tts"},
                     {"id": "models/gemini-2.5-flash-live"},
                     {"id": "models/gemini-2.5-flash-image"},
+                    {"id": "models/gemini-2.5-flash-preview-05-20"},
+                    {"id": "models/gemini-flash-latest"},
                     {"id": "models/gemini-2.5-pro"},
                     {"id": "models/gemini-2.5-flash-lite"},
                     {"id": "models/gemini-2.5-flash"},
-                    {"id": "models/gemini-3.0-flash"},
                     {"id": "models/gemini-2.0-flash"},
-                    {"id": "models/gemini-2.0-flash-lite"},
                     {"id": "models/gemini-1.5-pro"},
                 ]
             }
         )
         with patch("urllib.request.urlopen", return_value=fake) as mock_open:
             models = list_available_models("gemini", "AIza_fake_key")
-        self.assertEqual(len(models), 6)
-        self.assertEqual(models[0], "gemini-2.5-flash")
-        self.assertIn("gemini-3.0-flash", models)
-        self.assertIn("gemini-2.5-pro", models)
-        self.assertIn("gemini-2.5-flash-lite", models)
-        for bad in ("text-embedding-004", "imagen-3.0-generate-002", "veo-2.0-generate-001", "gemini-2.5-flash-tts", "gemini-2.5-flash-live", "gemini-2.5-flash-image"):
+        self.assertEqual(
+            models,
+            ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
+        )
+        for bad in (
+            "text-embedding-004",
+            "imagen-3.0-generate-002",
+            "veo-2.0-generate-001",
+            "gemini-2.5-flash-tts",
+            "gemini-2.5-flash-live",
+            "gemini-2.5-flash-image",
+            "gemini-2.5-flash-preview-05-20",
+            "gemini-flash-latest",
+        ):
             self.assertNotIn(bad, models)
         req = mock_open.call_args[0][0]
         self.assertTrue(req.full_url.endswith("/openai/models"))

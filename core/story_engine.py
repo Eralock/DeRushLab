@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -350,6 +351,7 @@ _EXCLUDED_MODEL_TOKENS: tuple[str, ...] = (
     "whisper",
     "dall-e",
     "guard",
+    "safeguard",
     "live",
     "moderation",
     "realtime",
@@ -362,6 +364,11 @@ _EXCLUDED_MODEL_TOKENS: tuple[str, ...] = (
     "gecko",
     "image",
     "vision-only",
+    "orpheus",
+    "canopy",
+    "playai",
+    "arabic",
+    "prompt-guard",
 )
 
 
@@ -371,12 +378,9 @@ def _rank_narrative_model(provider_key: str, model_id: str, default_model: str) 
     if low == default_model.lower():
         return (0, 0, low)
     if provider_key == "gemini":
-        # Priorise les versions récentes (ex. 2.5, 3.0) et flash > pro > flash-lite
-        version_score = 0
-        for tok, weight in (("3.", 1), ("2.5", 2), ("2.0", 3), ("1.5", 4)):
-            if tok in low:
-                version_score = weight
-                break
+        # Parse dynamiquement la version (ex. 3.8, 3.5, 2.5) et trie du plus récent au plus ancien
+        m = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+        ver = float(m.group(1)) if m else 0.0
         tier = 3
         if "flash-lite" in low:
             tier = 2
@@ -384,7 +388,8 @@ def _rank_narrative_model(provider_key: str, model_id: str, default_model: str) 
             tier = 0
         elif "pro" in low:
             tier = 1
-        return (1 + version_score, tier, low)
+        # Ordre négatif sur ver pour que 3.8 > 3.5 > 2.5
+        return (1, int(-ver * 100) + tier, low)
     if provider_key == "groq":
         if "70b" in low or "120b" in low:
             return (1, 0, low)
@@ -420,8 +425,11 @@ def _filter_narrative_models(provider_key: str, raw_models: list[str], default_m
                 continue
             if not any(tag in low for tag in ("flash", "pro")):
                 continue
-            # Écarte les variantes exp/tuning/preview anciennes (garde les versions récentes flash/pro/lite)
-            if "tuning" in low or "exp" in low:
+            # Ne garde que les meilleurs modèles Gemini stables (exclut preview/exp/tuning/thinking/latest/001/002)
+            if any(
+                bad in low
+                for bad in ("tuning", "exp", "preview", "thinking", "-latest", "-001", "-002", "customtools")
+            ):
                 continue
         elif provider_key == "openai":
             if not any(low.startswith(p) for p in ("gpt-4", "gpt-5", "o3", "o4")):
@@ -430,7 +438,8 @@ def _filter_narrative_models(provider_key: str, raw_models: list[str], default_m
         filtered.append(model_id)
 
     filtered.sort(key=lambda mid: _rank_narrative_model(provider_key, mid, default_model))
-    return filtered[:max_items]
+    cap = min(max_items, 3) if provider_key == "gemini" else max_items
+    return filtered[:cap]
 
 
 def list_available_models(
@@ -491,7 +500,21 @@ def _call_openai_compatible_llm(
     """Appelle une API OpenAI-compatible (Gemini, Groq, OpenAI) pour scorer un lot de segments."""
     base_url, model, _ = _resolve_llm_settings(llm_cfg)
     temperature = float(llm_cfg.get("temperature", 0.2))
-    timeout_sec = int(llm_cfg.get("timeout_sec", 60))
+    timeout_sec = int(llm_cfg.get("timeout_sec", 120))
+    max_retries = max(1, int(llm_cfg.get("max_retries", 3)))
+
+    # Allège les segments pour diviser par ~3 la taille du prompt et éviter les timeouts
+    compact_payload = dict(payload)
+    if isinstance(payload.get("segments"), list):
+        compact_payload["segments"] = [
+            {
+                "segment_id": s.get("segment_id"),
+                "start_sec": s.get("start_sec"),
+                "end_sec": s.get("end_sec"),
+                "text": s.get("text", ""),
+            }
+            for s in payload["segments"]
+        ]
 
     system_prompt = (
         "Tu es un chef monteur vidéo expert en narration (YouTube, documentaire, gaming, vlog). "
@@ -517,7 +540,7 @@ def _call_openai_compatible_llm(
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(compact_payload, ensure_ascii=False)},
             ],
         }
     ).encode("utf-8")
@@ -532,30 +555,53 @@ def _call_openai_compatible_llm(
         },
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-        content = raw["choices"][0]["message"]["content"]
-        parsed = json.loads(content)
-        selections = parsed.get("selections", [])
-        return selections if isinstance(selections, list) else []
-    except urllib.error.HTTPError as exc:
-        detail = ""
+
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
         try:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            pass
-        if exc.code in (401, 403):
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            content = raw["choices"][0]["message"]["content"]
+            parsed = json.loads(content)
+            selections = parsed.get("selections", [])
+            return selections if isinstance(selections, list) else []
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            if exc.code in (401, 403):
+                raise StoryEngineError(
+                    f"Clé API refusée ou invalide (HTTP {exc.code}) pour {model}. Vérifiez votre clé."
+                ) from exc
+            if exc.code == 429:
+                raise StoryEngineError(
+                    f"Quota API dépassé (HTTP 429) pour {model}. Réessayez plus tard ou changez de modèle/fournisseur."
+                ) from exc
+            if exc.code in (503, 504):
+                if attempt + 1 < max_retries:
+                    last_exc = exc
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                raise StoryEngineError(
+                    f"Serveur temporairement surchargé (HTTP {exc.code}) pour {model}. "
+                    "Réessayez dans quelques secondes ou passez sur Groq (gratuit, très rapide et stable)."
+                ) from exc
+            raise StoryEngineError(f"Échec API LLM HTTP {exc.code} ({model}) : {detail or exc.reason}") from exc
+        except (TimeoutError, urllib.error.URLError) as exc:
+            last_exc = exc
+            if attempt + 1 < max_retries:
+                time.sleep(2.0)
+                continue
             raise StoryEngineError(
-                f"Clé API refusée ou invalide (HTTP {exc.code}) pour {model}. Vérifiez votre clé."
+                f"Délai d'attente dépassé ({timeout_sec}s) avec {model}. "
+                "Essayez « gemini-2.5-flash-lite » ou Groq (« llama-3.3-70b-versatile »), beaucoup plus rapides."
             ) from exc
-        if exc.code == 429:
-            raise StoryEngineError(
-                f"Quota API dépassé (HTTP 429) pour {model}. Réessayez plus tard ou changez de modèle/fournisseur."
-            ) from exc
-        raise StoryEngineError(f"Échec API LLM HTTP {exc.code} ({model}) : {detail or exc.reason}") from exc
-    except (urllib.error.URLError, KeyError, json.JSONDecodeError, TimeoutError) as exc:
-        raise StoryEngineError(f"Échec de l'appel LLM ({model}) : {exc}") from exc
+        except (KeyError, json.JSONDecodeError) as exc:
+            raise StoryEngineError(f"Réponse invalide du modèle LLM ({model}) : {exc}") from exc
+
+    raise StoryEngineError(f"Échec de l'appel LLM ({model}) : {last_exc}")
 
 
 def _split_contiguous_ids(valid_ids: list[int]) -> list[list[int]]:

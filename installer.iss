@@ -1,6 +1,6 @@
 ; Script d'installation Inno Setup pour DeRushLab
 #define MyAppName "DeRushLab"
-#define MyAppVersion "0.2.11"
+#define MyAppVersion "0.2.12"
 #define MyAppExeName "DeRushLab.exe"
 
 [Setup]

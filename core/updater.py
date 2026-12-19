@@ -185,6 +185,11 @@ def launch_installer(installer_path: Path) -> None:
 
 
 RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.12": [
+        "Liste des modèles Gemini filtrée strictement sur les 3 meilleurs modèles texte stables (gemini-2.5-flash, gemini-2.5-flash-lite, gemini-2.5-pro).",
+        "Correction des timeouts LLM : prompt allégé (~3x plus rapide), timeout porté à 120s et nouvelle tentative automatique.",
+        "Message clair en cas de délai dépassé conseillant gemini-2.5-flash-lite ou Groq (llama-3.3-70b-versatile).",
+    ],
     "0.2.11": [
         "Ajout du support des IA narratives gratuites (Google Gemini, Groq) + OpenAI dans l'onglet 3 (Fil Rouge).",
         "Menu déroulant « Modèle » éditable rempli automatiquement selon les modèles accessibles par votre clé API (avec bouton Rafraîchir).",
