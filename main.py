@@ -86,10 +86,12 @@ from core.ingest import (
     resolve_ffmpeg_binaries,
 )
 from core.story_engine import (
+    LLM_PROVIDERS,
     STORY_SKELETON_FILENAME,
     build_multi_project_story_skeleton,
     build_story_skeleton,
     generate_youtube_chapters,
+    list_available_models,
     load_story_arc_preset,
     normalize_story_arc,
 )
@@ -672,6 +674,22 @@ class DerushWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class ModelsFetchWorker(QThread):
+    """Worker asynchrone : récupère les modèles accessibles par une clé API LLM."""
+
+    finished_ok = Signal(str, list)
+
+    def __init__(self, provider: str, api_key: str, base_url: str | None = None) -> None:
+        super().__init__()
+        self.provider = provider
+        self.api_key = api_key
+        self.base_url = base_url
+
+    def run(self) -> None:
+        models = list_available_models(self.provider, self.api_key, base_url=self.base_url)
+        self.finished_ok.emit(self.provider, models)
+
+
 class StoryWorker(QThread):
     """Worker asynchrone : structuration narrative via ``story_engine.py``."""
 
@@ -701,7 +719,9 @@ class StoryWorker(QThread):
     def run(self) -> None:
         try:
             if self.force_deterministic:
-                self.config.setdefault("llm", {})["api_key_env"] = "__DISABLED_FOR_OFFLINE_MODE__"
+                llm_cfg = self.config.setdefault("llm", {})
+                llm_cfg["api_key"] = ""
+                llm_cfg["api_key_env"] = "__DISABLED_FOR_OFFLINE_MODE__"
             if len(self.project_dirs) > 1:
                 self.log.emit(
                     f"[StoryEngine] Génération du squelette multi-rushs ({len(self.project_dirs)} vidéos)..."
@@ -905,6 +925,11 @@ class MainWindow(QMainWindow):
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._on_elapsed_tick)
+        self._models_worker: ModelsFetchWorker | None = None
+        self._models_debounce_timer = QTimer(self)
+        self._models_debounce_timer.setSingleShot(True)
+        self._models_debounce_timer.setInterval(650)
+        self._models_debounce_timer.timeout.connect(self._fetch_llm_models)
         self._search_debounce_timer = QTimer(self)
         self._search_debounce_timer.setSingleShot(True)
         self._search_debounce_timer.setInterval(150)
@@ -1393,6 +1418,43 @@ class MainWindow(QMainWindow):
         kw_row.addWidget(self.edit_priority_keywords, stretch=1)
         card_layout.addLayout(kw_row)
 
+        # Barre IA narrative compacte (Gemini / Groq gratuits + OpenAI)
+        llm_row = QHBoxLayout()
+        llm_row.setSpacing(6)
+        llm_row.addWidget(QLabel("IA narrative :"))
+        self.combo_llm_provider = QComboBox()
+        for key in ("gemini", "groq", "openai"):
+            preset = LLM_PROVIDERS[key]
+            self.combo_llm_provider.addItem(str(preset["label"]), key)
+        llm_row.addWidget(self.combo_llm_provider)
+
+        llm_row.addWidget(QLabel("Modèle :"))
+        self.combo_llm_model = QComboBox()
+        self.combo_llm_model.setEditable(True)
+        self.combo_llm_model.setMinimumWidth(185)
+        llm_row.addWidget(self.combo_llm_model)
+
+        self.btn_llm_refresh_models = QPushButton("Rafraîchir")
+        self.btn_llm_refresh_models.setToolTip("Charger les modèles accessibles avec cette clé API")
+        self.btn_llm_refresh_models.clicked.connect(self._fetch_llm_models)
+        llm_row.addWidget(self.btn_llm_refresh_models)
+
+        self.edit_llm_api_key = QLineEdit()
+        self.edit_llm_api_key.setEchoMode(QLineEdit.Password)
+        self.edit_llm_api_key.setPlaceholderText("Clé API (sauvegardée localement)")
+        llm_row.addWidget(self.edit_llm_api_key, stretch=1)
+
+        self.btn_llm_get_key = QPushButton("Clé gratuite")
+        self.btn_llm_get_key.clicked.connect(self._on_open_llm_key_url)
+        llm_row.addWidget(self.btn_llm_get_key)
+        card_layout.addLayout(llm_row)
+
+        self.lbl_llm_status = QLabel("● Sans clé — mode secours basique")
+        self.lbl_llm_status.setStyleSheet("color: #FBBF24; font-size: 12px; font-weight: 500;")
+        card_layout.addWidget(self.lbl_llm_status)
+
+        self._init_llm_controls()
+
         self.table_steps = QTableWidget(0, 5)
         self.table_steps.setAlternatingRowColors(True)
         self.table_steps.setHorizontalHeaderLabels(
@@ -1409,6 +1471,7 @@ class MainWindow(QMainWindow):
         self.chk_include_broll = QCheckBox("Inclure les plans visuels muets (B-roll)")
         self.chk_include_broll.setChecked(True)
         self.chk_force_deterministic = QCheckBox("Mode hors-ligne (sans clé API LLM)")
+        self.chk_force_deterministic.toggled.connect(lambda _c: self._update_llm_status_label())
         btn_steps_row.addWidget(self.btn_add_step)
         btn_steps_row.addWidget(self.btn_del_step)
         btn_steps_row.addStretch(1)
@@ -2422,6 +2485,128 @@ class MainWindow(QMainWindow):
             "etapes": etapes,
         }
 
+    def _init_llm_controls(self) -> None:
+        saved_provider = str(self._user_prefs.get("llm_provider") or "gemini").strip().lower()
+        if saved_provider not in LLM_PROVIDERS:
+            saved_provider = "gemini"
+        idx = self.combo_llm_provider.findData(saved_provider)
+        if idx >= 0:
+            self.combo_llm_provider.setCurrentIndex(idx)
+
+        self._populate_default_llm_models(saved_provider)
+        saved_model = str(self._user_prefs.get("llm_model") or "").strip()
+        if saved_model:
+            self.combo_llm_model.setCurrentText(saved_model)
+
+        saved_keys = self._user_prefs.get("llm_api_keys")
+        if isinstance(saved_keys, dict):
+            self.edit_llm_api_key.setText(str(saved_keys.get(saved_provider) or ""))
+
+        self.combo_llm_provider.currentIndexChanged.connect(self._on_llm_provider_changed)
+        self.combo_llm_model.currentTextChanged.connect(self._on_llm_model_changed)
+        self.edit_llm_api_key.textChanged.connect(self._on_llm_api_key_changed)
+        self._update_llm_status_label()
+
+    def _populate_default_llm_models(self, provider: str) -> None:
+        preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
+        models = list(preset.get("default_models") or [preset["default_model"]])
+        self.combo_llm_model.blockSignals(True)
+        self.combo_llm_model.clear()
+        self.combo_llm_model.addItems(models)
+        self.combo_llm_model.setCurrentText(str(preset["default_model"]))
+        self.combo_llm_model.blockSignals(False)
+
+    def _update_llm_status_label(self) -> None:
+        provider = str(self.combo_llm_provider.currentData() or "gemini")
+        preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
+        api_key = self.edit_llm_api_key.text().strip()
+        env_key = os.environ.get(str(preset.get("api_key_env") or ""), "").strip()
+        if hasattr(self, "chk_force_deterministic") and self.chk_force_deterministic.isChecked():
+            self.lbl_llm_status.setText("● Mode hors-ligne activé — sélection basique")
+            self.lbl_llm_status.setStyleSheet("color: #9CA3AF; font-size: 12px; font-weight: 500;")
+        elif api_key or env_key:
+            model = self.combo_llm_model.currentText().strip() or str(preset["default_model"])
+            src = "clé configurée" if api_key else f"env {preset['api_key_env']}"
+            self.lbl_llm_status.setText(f"● IA active ({provider} / {model} — {src})")
+            self.lbl_llm_status.setStyleSheet("color: #34D399; font-size: 12px; font-weight: 500;")
+        else:
+            self.lbl_llm_status.setText("● Sans clé — mode secours basique")
+            self.lbl_llm_status.setStyleSheet("color: #FBBF24; font-size: 12px; font-weight: 500;")
+
+    def _on_llm_provider_changed(self) -> None:
+        provider = str(self.combo_llm_provider.currentData() or "gemini")
+        self._user_prefs["llm_provider"] = provider
+        self._populate_default_llm_models(provider)
+        saved_keys = self._user_prefs.get("llm_api_keys")
+        key_val = str(saved_keys.get(provider) or "") if isinstance(saved_keys, dict) else ""
+        self.edit_llm_api_key.blockSignals(True)
+        self.edit_llm_api_key.setText(key_val)
+        self.edit_llm_api_key.blockSignals(False)
+        self._user_prefs["llm_model"] = self.combo_llm_model.currentText().strip()
+        save_user_prefs(self._user_prefs)
+        self._update_llm_status_label()
+        if key_val.strip():
+            self._models_debounce_timer.start()
+
+    def _on_llm_model_changed(self, text: str) -> None:
+        self._user_prefs["llm_model"] = text.strip()
+        save_user_prefs(self._user_prefs)
+        self._update_llm_status_label()
+
+    def _on_llm_api_key_changed(self, text: str) -> None:
+        provider = str(self.combo_llm_provider.currentData() or "gemini")
+        saved_keys = self._user_prefs.get("llm_api_keys")
+        if not isinstance(saved_keys, dict):
+            saved_keys = {}
+        saved_keys[provider] = text.strip()
+        self._user_prefs["llm_api_keys"] = saved_keys
+        save_user_prefs(self._user_prefs)
+        self._update_llm_status_label()
+        if len(text.strip()) >= 12:
+            self._models_debounce_timer.start()
+
+    def _on_open_llm_key_url(self) -> None:
+        provider = str(self.combo_llm_provider.currentData() or "gemini")
+        preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
+        url = str(preset.get("key_url") or "https://aistudio.google.com/apikey")
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _fetch_llm_models(self) -> None:
+        provider = str(self.combo_llm_provider.currentData() or "gemini")
+        api_key = self.edit_llm_api_key.text().strip()
+        preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
+        if not api_key:
+            self._populate_default_llm_models(provider)
+            self._update_llm_status_label()
+            return
+        if self._models_worker is not None and self._models_worker.isRunning():
+            return
+        self.btn_llm_refresh_models.setEnabled(False)
+        self.btn_llm_refresh_models.setText("...")
+        worker = ModelsFetchWorker(provider, api_key, base_url=str(preset["base_url"]))
+        worker.finished_ok.connect(self._on_llm_models_fetched)
+        self._models_worker = worker
+        worker.start()
+
+    def _on_llm_models_fetched(self, provider: str, models: list[str]) -> None:
+        self.btn_llm_refresh_models.setEnabled(True)
+        self.btn_llm_refresh_models.setText("Rafraîchir")
+        current_provider = str(self.combo_llm_provider.currentData() or "gemini")
+        if provider != current_provider or not models:
+            return
+        current_model = self.combo_llm_model.currentText().strip()
+        self.combo_llm_model.blockSignals(True)
+        self.combo_llm_model.clear()
+        self.combo_llm_model.addItems(models)
+        if current_model in models:
+            self.combo_llm_model.setCurrentText(current_model)
+        else:
+            self.combo_llm_model.setCurrentIndex(0)
+        self.combo_llm_model.blockSignals(False)
+        self._user_prefs["llm_model"] = self.combo_llm_model.currentText().strip()
+        save_user_prefs(self._user_prefs)
+        self._update_llm_status_label()
+
     def _on_generate_skeleton(self) -> None:
         if not self.current_project_dir:
             QMessageBox.warning(self, "Projet requis", "Ouvrez ou lancez d'abord un projet dans la page 1.")
@@ -2430,6 +2615,23 @@ class MainWindow(QMainWindow):
         custom_arc = self._collect_custom_story_arc()
         kw_raw = self.edit_priority_keywords.text().strip()
         priority_keywords = [k.strip() for k in kw_raw.split(",") if k.strip()]
+
+        story_cfg = copy.deepcopy(self.config)
+        force_offline = self.chk_force_deterministic.isChecked()
+        if not force_offline:
+            provider = str(self.combo_llm_provider.currentData() or "gemini")
+            preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
+            model_name = self.combo_llm_model.currentText().strip() or str(preset["default_model"])
+            api_key = self.edit_llm_api_key.text().strip()
+            story_cfg.setdefault("llm", {}).update(
+                {
+                    "provider": provider,
+                    "base_url": str(preset["base_url"]),
+                    "model": model_name,
+                    "api_key": api_key,
+                    "api_key_env": str(preset["api_key_env"]),
+                }
+            )
 
         self.btn_generate_skeleton.setEnabled(False)
         self._set_badge(self.lbl_status_story, "Squelette", "En cours")
@@ -2440,11 +2642,11 @@ class MainWindow(QMainWindow):
         )
         worker = StoryWorker(
             str(self.current_project_dir),
-            self.config,
+            story_cfg,
             custom_arc,
             priority_keywords=priority_keywords,
             include_broll=self.chk_include_broll.isChecked(),
-            force_deterministic=self.chk_force_deterministic.isChecked(),
+            force_deterministic=force_offline,
             project_dirs=target_dirs,
         )
         worker.log.connect(self._append_log)

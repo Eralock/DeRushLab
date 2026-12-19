@@ -304,22 +304,133 @@ def _build_broll_candidates(
     return broll
 
 
+LLM_PROVIDERS: dict[str, dict[str, Any]] = {
+    "gemini": {
+        "label": "Google Gemini (Gratuit — recommandé)",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "default_model": "gemini-2.5-flash",
+        "default_models": [
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-pro",
+        ],
+        "api_key_env": "GEMINI_API_KEY",
+        "key_url": "https://aistudio.google.com/apikey",
+    },
+    "groq": {
+        "label": "Groq (Gratuit — ultra rapide)",
+        "base_url": "https://api.groq.com/openai/v1",
+        "default_model": "llama-3.3-70b-versatile",
+        "default_models": [
+            "llama-3.3-70b-versatile",
+        ],
+        "api_key_env": "GROQ_API_KEY",
+        "key_url": "https://console.groq.com/keys",
+    },
+    "openai": {
+        "label": "OpenAI (Optionnel / payant)",
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4o-mini",
+        "default_models": [
+            "gpt-4o-mini",
+        ],
+        "api_key_env": "OPENAI_API_KEY",
+        "key_url": "https://platform.openai.com/api-keys",
+    },
+}
+
+
+def list_available_models(
+    provider: str,
+    api_key: str,
+    base_url: str | None = None,
+    timeout_sec: int = 10,
+) -> list[str]:
+    """Interroge ``GET {base_url}/models`` et retourne les modèles accessibles par ``api_key``.
+
+    En cas de clé vide ou d'erreur réseau/HTTP, retourne la liste ``default_models`` du preset.
+    """
+    provider_key = str(provider or "gemini").strip().lower()
+    preset = LLM_PROVIDERS.get(provider_key, LLM_PROVIDERS["openai"])
+    fallback = list(preset.get("default_models") or [preset["default_model"]])
+    clean_key = str(api_key or "").strip()
+    if not clean_key:
+        return fallback
+
+    resolved_base = str(base_url or preset["base_url"]).rstrip("/")
+    req = urllib.request.Request(
+        f"{resolved_base}/models",
+        headers={
+            "Authorization": f"Bearer {clean_key}",
+            "Accept": "application/json",
+            "User-Agent": "DeRushLab/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        raw_items = payload.get("data") or []
+        models: list[str] = []
+        seen: set[str] = set()
+        for item in raw_items:
+            raw_id = str(item.get("id") or "").strip()
+            if not raw_id:
+                continue
+            # Gemini retourne parfois "models/gemini-2.5-flash"
+            model_id = raw_id[7:] if raw_id.startswith("models/") else raw_id
+            if model_id not in seen:
+                seen.add(model_id)
+                models.append(model_id)
+        if not models:
+            return fallback
+        # Remonte le modèle par défaut du preset en première position s'il est disponible
+        default_m = str(preset.get("default_model") or "")
+        if default_m in models:
+            models.remove(default_m)
+            models.insert(0, default_m)
+        return models
+    except Exception:
+        return fallback
+
+
+def _resolve_llm_settings(llm_cfg: dict[str, Any]) -> tuple[str, str, str]:
+    """Retourne ``(base_url, model, api_key)`` en appliquant le preset du fournisseur."""
+    provider_key = str(llm_cfg.get("provider") or "gemini").strip().lower()
+    preset = LLM_PROVIDERS.get(provider_key, LLM_PROVIDERS["openai"])
+    base_url = str(llm_cfg.get("base_url") or preset["base_url"]).rstrip("/")
+    model = str(llm_cfg.get("model") or preset["default_model"]).strip()
+    api_key_env = str(llm_cfg.get("api_key_env") or preset["api_key_env"])
+    api_key = str(llm_cfg.get("api_key") or "").strip() or os.environ.get(api_key_env, "").strip()
+    return base_url, model, api_key
+
+
 def _call_openai_compatible_llm(
     payload: dict[str, Any],
     llm_cfg: dict[str, Any],
     api_key: str,
 ) -> list[dict[str, Any]]:
-    """Appelle une API OpenAI-compatible pour scorer un lot de segments."""
-    model = str(llm_cfg.get("model", "gpt-4o-mini"))
+    """Appelle une API OpenAI-compatible (Gemini, Groq, OpenAI) pour scorer un lot de segments."""
+    base_url, model, _ = _resolve_llm_settings(llm_cfg)
     temperature = float(llm_cfg.get("temperature", 0.2))
     timeout_sec = int(llm_cfg.get("timeout_sec", 60))
-    base_url = str(llm_cfg.get("base_url", "https://api.openai.com/v1")).rstrip("/")
 
     system_prompt = (
-        "Tu es un assistant de montage vidéo. À partir des étapes du fil rouge et d'un lot de "
-        "segments transcrits, retourne un JSON {\"selections\": [...]} où chaque élément contient "
-        "uniquement : etape_ordre (int), segment_ids (liste d'int existants et consécutifs), "
-        "score (float 0..1), resume (str), note_montage (str). N'invente jamais de segment_id."
+        "Tu es un chef monteur vidéo expert en narration (YouTube, documentaire, gaming, vlog). "
+        "À partir des étapes du fil rouge (ordre, nom_etape, objectif_narratif, criteres_selection), "
+        "des mots-clés prioritaires et d'un lot de segments transcrits, sélectionne UNIQUEMENT les "
+        "passages qui font réellement avancer l'histoire, créent de la tension, de l'émotion, de "
+        "l'humour ou une révélation.\n"
+        "RÈGLES STRICTES :\n"
+        "1. REJETTE les passages plats, vides, répétitifs, les déplacements sans enjeu ou les temps morts.\n"
+        "2. Privilégie des séquences continues cohérentes (segment_ids consécutifs) avec un vrai sens narratif.\n"
+        "3. Respecte l'ordre et la logique de progression des étapes : ne colle pas deux scènes sans rapport.\n"
+        "4. Si un lot ne contient rien de pertinent, retourne {\"selections\": []}.\n"
+        "5. Retourne UNIQUEMENT un JSON {\"selections\": [...]} où chaque objet contient : "
+        "etape_ordre (int), segment_ids (liste d'int existants et consécutifs du lot), "
+        "score (float 0..1), resume (str concis décrivant l'action réelle), "
+        "note_montage (str expliquant pourquoi ce passage sert l'étape). "
+        "N'invente JAMAIS de segment_id."
     )
     body = json.dumps(
         {
@@ -339,6 +450,7 @@ def _call_openai_compatible_llm(
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
+            "User-Agent": "DeRushLab/1.0",
         },
         method="POST",
     )
@@ -349,8 +461,23 @@ def _call_openai_compatible_llm(
         parsed = json.loads(content)
         selections = parsed.get("selections", [])
         return selections if isinstance(selections, list) else []
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        if exc.code in (401, 403):
+            raise StoryEngineError(
+                f"Clé API refusée ou invalide (HTTP {exc.code}) pour {model}. Vérifiez votre clé."
+            ) from exc
+        if exc.code == 429:
+            raise StoryEngineError(
+                f"Quota API dépassé (HTTP 429) pour {model}. Réessayez plus tard ou changez de modèle/fournisseur."
+            ) from exc
+        raise StoryEngineError(f"Échec API LLM HTTP {exc.code} ({model}) : {detail or exc.reason}") from exc
     except (urllib.error.URLError, KeyError, json.JSONDecodeError, TimeoutError) as exc:
-        raise StoryEngineError(f"Échec de l'appel LLM : {exc}") from exc
+        raise StoryEngineError(f"Échec de l'appel LLM ({model}) : {exc}") from exc
 
 
 def _split_contiguous_ids(valid_ids: list[int]) -> list[list[int]]:
@@ -619,8 +746,7 @@ def build_story_skeleton(
     )
 
     llm_cfg = config.get("llm", {})
-    api_key_env = str(llm_cfg.get("api_key_env", "OPENAI_API_KEY"))
-    api_key = os.environ.get(api_key_env, "").strip()
+    _, _, api_key = _resolve_llm_settings(llm_cfg)
     total_duration_sec = max((float(s["end_sec"]) for s in segments), default=0.0)
 
     raw_candidates: list[dict[str, Any]] = []
@@ -841,8 +967,7 @@ def build_multi_project_story_skeleton(
     )
 
     llm_cfg = config.get("llm", {})
-    api_key_env = str(llm_cfg.get("api_key_env", "OPENAI_API_KEY"))
-    api_key = os.environ.get(api_key_env, "").strip()
+    _, _, api_key = _resolve_llm_settings(llm_cfg)
     kw_list = [k.strip() for k in (priority_keywords or []) if k.strip()]
 
     raw_candidates: list[dict[str, Any]] = []

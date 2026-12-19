@@ -185,6 +185,12 @@ def launch_installer(installer_path: Path) -> None:
 
 
 RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.11": [
+        "Ajout du support des IA narratives gratuites (Google Gemini, Groq) + OpenAI dans l'onglet 3 (Fil Rouge).",
+        "Menu déroulant « Modèle » éditable rempli automatiquement selon les modèles accessibles par votre clé API (avec bouton Rafraîchir).",
+        "Clé API sauvegardée localement (user_prefs.json) avec bouton « Clé gratuite » et indicateur d'état en direct.",
+        "Prompt narratif renforcé : rejette les passages plats/répétitifs et privilégie des séquences continues cohérentes.",
+    ],
     "0.2.10": [
         "Onglet 3 (Fil Rouge) : la colonne « Part durée (%) » est remplacée par « Durée (min) » avec conversion automatique.",
         "Saisie directe des minutes par étape (virgule ou point acceptés), la durée cible totale s'adapte automatiquement.",

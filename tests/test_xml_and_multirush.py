@@ -106,7 +106,10 @@ class TestXmlAndMultiRush(unittest.TestCase):
 
             skeleton = build_multi_project_story_skeleton(
                 [proj_a, proj_b],
-                {"story_engine": {"min_clip_duration_sec": 2.0, "max_clip_duration_sec": 15.0}},
+                {
+                    "story_engine": {"min_clip_duration_sec": 2.0, "max_clip_duration_sec": 15.0},
+                    "llm": {"api_key": "", "api_key_env": "__DISABLED_FOR_TEST__"},
+                },
                 story_arc=arc,
             )
 
