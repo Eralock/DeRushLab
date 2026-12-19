@@ -1,18 +1,19 @@
-; Script d'installation Inno Setup pour Video Derush App
-#define MyAppName "Video Derush App"
-#define MyAppVersion "0.1.0"
-#define MyAppExeName "VideoDerushApp.exe"
+; Script d'installation Inno Setup pour DeRushLab
+#define MyAppName "DeRushLab"
+#define MyAppVersion "0.2.5"
+#define MyAppExeName "DeRushLab.exe"
 
 [Setup]
 AppId={{8D6F7A21-4E9B-4A3C-9F12-7E5A1B2C3D4E}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppPublisher=Video Derush App
-DefaultDirName={localappdata}\Programs\VideoDerushApp
+AppPublisher=DeRushLab
+DefaultDirName={localappdata}\Programs\DeRushLab
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
+SetupIconFile=assets\derushlab.ico
 OutputDir=dist
-OutputBaseFilename=VideoDerushApp_Setup_v{#MyAppVersion}
+OutputBaseFilename=DeRushLab_Setup_v{#MyAppVersion}
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
@@ -26,7 +27,7 @@ Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "dist\VideoDerushApp\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\DeRushLab\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"

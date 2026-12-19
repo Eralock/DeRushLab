@@ -465,6 +465,12 @@ def _resolve_ffplay(config: dict[str, Any]) -> str | None:
             candidate = folder / name
             if candidate.is_file():
                 return str(candidate)
+    bundled_dir = APP_DIR / "ffmpeg"
+    if bundled_dir.is_dir():
+        for name in ("ffplay.exe", "ffplay"):
+            candidate = bundled_dir / name
+            if candidate.is_file():
+                return str(candidate)
     return shutil.which("ffplay")
 
 

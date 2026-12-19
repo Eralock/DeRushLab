@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -55,8 +56,15 @@ def _find_binary_in_dir(directory: Path, name: str) -> str | None:
     return None
 
 
+def _get_bundled_ffmpeg_dir() -> Path:
+    """Retourne le dossier ``ffmpeg/`` embarqué à côté de l'application."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "ffmpeg"
+    return Path(__file__).resolve().parents[1] / "ffmpeg"
+
+
 def resolve_ffmpeg_binaries(config: dict[str, Any] | None = None) -> tuple[str, str]:
-    """Résout les chemins vers ``ffmpeg`` et ``ffprobe`` via ``config.yaml`` ou le ``PATH``."""
+    """Résout ``ffmpeg`` et ``ffprobe`` (config.yaml, dossier embarqué ``ffmpeg/``, puis ``PATH``)."""
     raw_path = ""
     if config:
         raw_path = str(
@@ -67,6 +75,7 @@ def resolve_ffmpeg_binaries(config: dict[str, Any] | None = None) -> tuple[str, 
 
     ffmpeg_bin: str | None = None
     ffprobe_bin: str | None = None
+    missing_configured: Path | None = None
 
     if raw_path:
         configured = Path(raw_path).expanduser()
@@ -77,18 +86,27 @@ def resolve_ffmpeg_binaries(config: dict[str, Any] | None = None) -> tuple[str, 
             ffmpeg_bin = str(configured)
             ffprobe_bin = _find_binary_in_dir(configured.parent, "ffprobe")
         else:
-            raise FileNotFoundError(f"Chemin ffmpeg_path introuvable : {configured}")
+            missing_configured = configured
+
+    bundled_dir = _get_bundled_ffmpeg_dir()
+    if bundled_dir.is_dir():
+        ffmpeg_bin = ffmpeg_bin or _find_binary_in_dir(bundled_dir, "ffmpeg")
+        ffprobe_bin = ffprobe_bin or _find_binary_in_dir(bundled_dir, "ffprobe")
 
     ffmpeg_bin = ffmpeg_bin or shutil.which("ffmpeg")
     ffprobe_bin = ffprobe_bin or shutil.which("ffprobe")
 
     if not ffmpeg_bin:
+        hint = f" (chemin configuré introuvable : {missing_configured})" if missing_configured else ""
         raise FileNotFoundError(
-            "Exécutable 'ffmpeg' introuvable. Renseignez 'ffmpeg_path' dans config.yaml ou ajoutez-le au PATH."
+            "Exécutable 'ffmpeg' introuvable"
+            f"{hint}. Vérifiez le dossier 'ffmpeg/' embarqué, renseignez 'ffmpeg_path' dans config.yaml ou ajoutez-le au PATH."
         )
     if not ffprobe_bin:
+        hint = f" (chemin configuré introuvable : {missing_configured})" if missing_configured else ""
         raise FileNotFoundError(
-            "Exécutable 'ffprobe' introuvable. Renseignez 'ffmpeg_path' dans config.yaml ou ajoutez-le au PATH."
+            "Exécutable 'ffprobe' introuvable"
+            f"{hint}. Vérifiez le dossier 'ffmpeg/' embarqué, renseignez 'ffmpeg_path' dans config.yaml ou ajoutez-le au PATH."
         )
     return ffmpeg_bin, ffprobe_bin
 
