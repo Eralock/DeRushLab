@@ -323,6 +323,7 @@ LLM_PROVIDERS: dict[str, dict[str, Any]] = {
         "default_model": "llama-3.3-70b-versatile",
         "default_models": [
             "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
         ],
         "api_key_env": "GROQ_API_KEY",
         "key_url": "https://console.groq.com/keys",
@@ -333,11 +334,103 @@ LLM_PROVIDERS: dict[str, dict[str, Any]] = {
         "default_model": "gpt-4o-mini",
         "default_models": [
             "gpt-4o-mini",
+            "gpt-4o",
         ],
         "api_key_env": "OPENAI_API_KEY",
         "key_url": "https://platform.openai.com/api-keys",
     },
 }
+
+_EXCLUDED_MODEL_TOKENS: tuple[str, ...] = (
+    "embedding",
+    "imagen",
+    "veo",
+    "tts",
+    "audio",
+    "whisper",
+    "dall-e",
+    "guard",
+    "live",
+    "moderation",
+    "realtime",
+    "transcribe",
+    "sora",
+    "computer-use",
+    "robotics",
+    "aqa",
+    "bison",
+    "gecko",
+    "image",
+    "vision-only",
+)
+
+
+def _rank_narrative_model(provider_key: str, model_id: str, default_model: str) -> tuple[int, int, str]:
+    """Score de tri : modèle par défaut / meilleur & plus récent d'abord, plus léger ensuite."""
+    low = model_id.lower()
+    if low == default_model.lower():
+        return (0, 0, low)
+    if provider_key == "gemini":
+        # Priorise les versions récentes (ex. 2.5, 3.0) et flash > pro > flash-lite
+        version_score = 0
+        for tok, weight in (("3.", 1), ("2.5", 2), ("2.0", 3), ("1.5", 4)):
+            if tok in low:
+                version_score = weight
+                break
+        tier = 3
+        if "flash-lite" in low:
+            tier = 2
+        elif "flash" in low:
+            tier = 0
+        elif "pro" in low:
+            tier = 1
+        return (1 + version_score, tier, low)
+    if provider_key == "groq":
+        if "70b" in low or "120b" in low:
+            return (1, 0, low)
+        if "32b" in low or "mixtral" in low:
+            return (1, 1, low)
+        if "8b" in low or "instant" in low:
+            return (2, 0, low)
+        return (3, 0, low)
+    # openai
+    if low.startswith("gpt-4o") and "mini" not in low:
+        return (1, 0, low)
+    if "gpt-4.1" in low or "gpt-5" in low:
+        return (1, 1, low)
+    if "mini" in low:
+        return (2, 0, low)
+    return (3, 0, low)
+
+
+def _filter_narrative_models(provider_key: str, raw_models: list[str], default_model: str, max_items: int = 6) -> list[str]:
+    """Filtre une liste brute de modèles API pour ne garder que les meilleurs modèles texte narratifs."""
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for raw_id in raw_models:
+        model_id = raw_id[7:] if raw_id.startswith("models/") else raw_id
+        model_id = model_id.strip()
+        if not model_id or model_id in seen:
+            continue
+        low = model_id.lower()
+        if any(tok in low for tok in _EXCLUDED_MODEL_TOKENS):
+            continue
+        if provider_key == "gemini":
+            if not low.startswith("gemini-"):
+                continue
+            if not any(tag in low for tag in ("flash", "pro")):
+                continue
+            # Écarte les variantes exp/tuning/preview anciennes (garde les versions récentes flash/pro/lite)
+            if "tuning" in low or "exp" in low:
+                continue
+        elif provider_key == "openai":
+            if not any(low.startswith(p) for p in ("gpt-4", "gpt-5", "o3", "o4")):
+                continue
+        seen.add(model_id)
+        filtered.append(model_id)
+
+    filtered.sort(key=lambda mid: _rank_narrative_model(provider_key, mid, default_model))
+    return filtered[:max_items]
 
 
 def list_available_models(
@@ -345,14 +438,16 @@ def list_available_models(
     api_key: str,
     base_url: str | None = None,
     timeout_sec: int = 10,
+    max_items: int = 6,
 ) -> list[str]:
-    """Interroge ``GET {base_url}/models`` et retourne les modèles accessibles par ``api_key``.
+    """Interroge ``GET {base_url}/models`` et retourne les meilleurs modèles texte accessibles (max 6).
 
-    En cas de clé vide ou d'erreur réseau/HTTP, retourne la liste ``default_models`` du preset.
+    En cas de clé vide, de liste vide après filtrage ou d'erreur réseau/HTTP, retourne ``default_models``.
     """
     provider_key = str(provider or "gemini").strip().lower()
     preset = LLM_PROVIDERS.get(provider_key, LLM_PROVIDERS["openai"])
-    fallback = list(preset.get("default_models") or [preset["default_model"]])
+    default_model = str(preset.get("default_model") or "")
+    fallback = list(preset.get("default_models") or [default_model])
     clean_key = str(api_key or "").strip()
     if not clean_key:
         return fallback
@@ -370,26 +465,9 @@ def list_available_models(
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-        raw_items = payload.get("data") or []
-        models: list[str] = []
-        seen: set[str] = set()
-        for item in raw_items:
-            raw_id = str(item.get("id") or "").strip()
-            if not raw_id:
-                continue
-            # Gemini retourne parfois "models/gemini-2.5-flash"
-            model_id = raw_id[7:] if raw_id.startswith("models/") else raw_id
-            if model_id not in seen:
-                seen.add(model_id)
-                models.append(model_id)
-        if not models:
-            return fallback
-        # Remonte le modèle par défaut du preset en première position s'il est disponible
-        default_m = str(preset.get("default_model") or "")
-        if default_m in models:
-            models.remove(default_m)
-            models.insert(0, default_m)
-        return models
+        raw_items = [str(item.get("id") or "") for item in (payload.get("data") or [])]
+        models = _filter_narrative_models(provider_key, raw_items, default_model, max_items=max_items)
+        return models or fallback
     except Exception:
         return fallback
 

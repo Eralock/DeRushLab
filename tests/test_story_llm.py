@@ -48,7 +48,15 @@ class TestStoryLLM(unittest.TestCase):
             ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
         )
         self.assertEqual(LLM_PROVIDERS["groq"]["default_model"], "llama-3.3-70b-versatile")
+        self.assertEqual(
+            LLM_PROVIDERS["groq"]["default_models"],
+            ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        )
         self.assertEqual(LLM_PROVIDERS["openai"]["default_model"], "gpt-4o-mini")
+        self.assertEqual(
+            LLM_PROVIDERS["openai"]["default_models"],
+            ["gpt-4o-mini", "gpt-4o"],
+        )
 
     def test_resolve_llm_settings_reads_api_key_from_config(self) -> None:
         base_url, model, api_key = _resolve_llm_settings(
@@ -65,27 +73,59 @@ class TestStoryLLM(unittest.TestCase):
             ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
         )
 
-        # Réponse mockée avec préfixe "models/" (Gemini)
+        # Réponse mockée Gemini avec modèles parasites (audio, imagen, embedding, tts, etc.) + cap max 6
         fake = _FakeResp(
             {
                 "data": [
+                    {"id": "models/text-embedding-004"},
+                    {"id": "models/imagen-3.0-generate-002"},
+                    {"id": "models/veo-2.0-generate-001"},
+                    {"id": "models/gemini-2.5-flash-tts"},
+                    {"id": "models/gemini-2.5-flash-live"},
+                    {"id": "models/gemini-2.5-flash-image"},
                     {"id": "models/gemini-2.5-pro"},
+                    {"id": "models/gemini-2.5-flash-lite"},
                     {"id": "models/gemini-2.5-flash"},
+                    {"id": "models/gemini-3.0-flash"},
+                    {"id": "models/gemini-2.0-flash"},
+                    {"id": "models/gemini-2.0-flash-lite"},
+                    {"id": "models/gemini-1.5-pro"},
                 ]
             }
         )
         with patch("urllib.request.urlopen", return_value=fake) as mock_open:
             models = list_available_models("gemini", "AIza_fake_key")
-        self.assertEqual(models, ["gemini-2.5-flash", "gemini-2.5-pro"])
+        self.assertEqual(len(models), 6)
+        self.assertEqual(models[0], "gemini-2.5-flash")
+        self.assertIn("gemini-3.0-flash", models)
+        self.assertIn("gemini-2.5-pro", models)
+        self.assertIn("gemini-2.5-flash-lite", models)
+        for bad in ("text-embedding-004", "imagen-3.0-generate-002", "veo-2.0-generate-001", "gemini-2.5-flash-tts", "gemini-2.5-flash-live", "gemini-2.5-flash-image"):
+            self.assertNotIn(bad, models)
         req = mock_open.call_args[0][0]
         self.assertTrue(req.full_url.endswith("/openai/models"))
         self.assertEqual(req.get_header("Authorization"), "Bearer AIza_fake_key")
+
+        # Filtrage Groq : exclut whisper et guard
+        fake_groq = _FakeResp(
+            {
+                "data": [
+                    {"id": "whisper-large-v3"},
+                    {"id": "llama-guard-3-8b"},
+                    {"id": "llama-3.1-8b-instant"},
+                    {"id": "llama-3.3-70b-versatile"},
+                ]
+            }
+        )
+        with patch("urllib.request.urlopen", return_value=fake_groq):
+            g_models = list_available_models("groq", "gsk_fake_key")
+        self.assertEqual(g_models, ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"])
 
         # Erreur réseau -> fallback sans crash
         with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
             self.assertEqual(
                 list_available_models("groq", "gsk_fake"),
-                ["llama-3.3-70b-versatile"],
+                ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
             )
 
     def test_call_llm_prompt_and_http_errors(self) -> None:
