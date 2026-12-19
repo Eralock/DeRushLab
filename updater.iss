@@ -1,7 +1,7 @@
-; Installeur de mise à jour Inno Setup — DeRushLab (maj_012)
+; Installeur de mise à jour Inno Setup — DeRushLab (maj_013)
 #define MyAppName "DeRushLab"
-#define MyUpdateId "maj_012"
-#define MyAppVersion "0.2.5"
+#define MyUpdateId "maj_013"
+#define MyAppVersion "0.2.6"
 #define MyAppExeName "DeRushLab.exe"
 
 [Setup]

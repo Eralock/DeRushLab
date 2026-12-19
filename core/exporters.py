@@ -191,6 +191,20 @@ def export_edl(
     return out
 
 
+def _build_rate_el(parent: ET.Element, timebase: int, is_ntsc: str) -> ET.Element:
+    rate = ET.SubElement(parent, "rate")
+    ET.SubElement(rate, "timebase").text = str(timebase)
+    ET.SubElement(rate, "ntsc").text = is_ntsc
+    return rate
+
+
+def _format_pathurl(media_path: str) -> str:
+    p = Path(media_path)
+    if p.is_absolute():
+        return p.as_uri()
+    return media_path
+
+
 def export_xml(
     skeleton: dict[str, Any],
     state: dict[str, Any],
@@ -198,59 +212,126 @@ def export_xml(
     *,
     fps: float = 25.0,
 ) -> Path:
-    """Exporte la timeline au format XML montage (``<xmeml version="4">``)."""
+    """Exporte la timeline au format XML montage (``<xmeml version="4">`` compatible Premiere/Resolve)."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     timebase = max(1, int(round(float(fps))))
     is_ntsc = "TRUE" if abs(fps - 29.97) < 0.05 or abs(fps - 59.94) < 0.05 else "FALSE"
 
-    media_path = state.get("source", {}).get("media_path", "source_clip.mp4")
-    clip_name = Path(media_path).name
-    total_dur_frames = _seconds_to_frames(float(skeleton.get("duree_selectionnee_sec", 0.0)), fps)
+    source_info = state.get("source", {}) if isinstance(state, dict) else {}
+    default_media_path = str(source_info.get("media_path") or "source_clip.mp4")
+    default_dur_sec = float(source_info.get("duration_sec") or 0.0)
+    width = int(source_info.get("width") or 1920)
+    height = int(source_info.get("height") or 1080)
+
+    plans = skeleton.get("plans") or []
+    rec_cursor_frames = 0
+    clip_entries: list[tuple[int, dict[str, Any], str, int, int, int, int, int]] = []
+    file_ids: dict[str, str] = {}
+    file_max_out: dict[str, int] = {}
+
+    for idx, plan in enumerate(plans, start=1):
+        plan_media = str(plan.get("media_path") or default_media_path)
+        if plan_media not in file_ids:
+            file_ids[plan_media] = f"file-{len(file_ids) + 1}"
+        in_frames = _seconds_to_frames(float(plan["start_sec"]), fps)
+        out_frames = _seconds_to_frames(float(plan["end_sec"]), fps)
+        dur_frames = max(1, out_frames - in_frames)
+        out_frames = in_frames + dur_frames
+        start_frames = rec_cursor_frames
+        end_frames = start_frames + dur_frames
+        rec_cursor_frames = end_frames
+        file_max_out[plan_media] = max(file_max_out.get(plan_media, 0), out_frames)
+        clip_entries.append((idx, plan, plan_media, in_frames, out_frames, dur_frames, start_frames, end_frames))
+
+    total_dur_frames = rec_cursor_frames or _seconds_to_frames(
+        float(skeleton.get("duree_selectionnee_sec", 0.0)), fps
+    )
 
     root = ET.Element("xmeml", version="4")
     sequence = ET.SubElement(root, "sequence", id="sequence-1")
     ET.SubElement(sequence, "name").text = str(skeleton.get("titre_projet", "Video Derush"))
     ET.SubElement(sequence, "duration").text = str(total_dur_frames)
-
-    rate = ET.SubElement(sequence, "rate")
-    ET.SubElement(rate, "timebase").text = str(timebase)
-    ET.SubElement(rate, "ntsc").text = is_ntsc
+    _build_rate_el(sequence, timebase, is_ntsc)
 
     media = ET.SubElement(sequence, "media")
     video = ET.SubElement(media, "video")
-    track = ET.SubElement(video, "track")
+    v_format = ET.SubElement(video, "format")
+    v_sc = ET.SubElement(v_format, "samplecharacteristics")
+    _build_rate_el(v_sc, timebase, is_ntsc)
+    ET.SubElement(v_sc, "width").text = str(width)
+    ET.SubElement(v_sc, "height").text = str(height)
+    video_track = ET.SubElement(video, "track")
 
-    rec_cursor_frames = 0
-    for idx, plan in enumerate(skeleton.get("plans") or [], start=1):
-        in_frames = _seconds_to_frames(float(plan["start_sec"]), fps)
-        out_frames = _seconds_to_frames(float(plan["end_sec"]), fps)
-        dur_frames = max(1, out_frames - in_frames)
-        start_frames = rec_cursor_frames
-        end_frames = start_frames + dur_frames
-        rec_cursor_frames = end_frames
+    audio = ET.SubElement(media, "audio")
+    audio_track = ET.SubElement(audio, "track")
 
-        clipitem = ET.SubElement(track, "clipitem", id=f"clipitem-{idx}")
-        ET.SubElement(clipitem, "name").text = f"{plan['nom_etape']} - Plan {plan['plan_index']}"
+    defined_file_ids: set[str] = set()
+    for idx, plan, plan_media, in_frames, out_frames, dur_frames, start_frames, end_frames in clip_entries:
+        clip_name = Path(plan_media).name
+        file_id = file_ids[plan_media]
+        plan_label = f"{plan.get('nom_etape', 'Plan')} - Plan {plan.get('plan_index', idx)}"
+        file_dur_frames = max(
+            file_max_out.get(plan_media, out_frames),
+            _seconds_to_frames(default_dur_sec, fps) if plan_media == default_media_path else out_frames,
+        )
+
+        # Clip vidéo
+        clipitem = ET.SubElement(video_track, "clipitem", id=f"clipitem-{idx}")
+        ET.SubElement(clipitem, "name").text = plan_label
         ET.SubElement(clipitem, "duration").text = str(dur_frames)
+        _build_rate_el(clipitem, timebase, is_ntsc)
         ET.SubElement(clipitem, "start").text = str(start_frames)
         ET.SubElement(clipitem, "end").text = str(end_frames)
         ET.SubElement(clipitem, "in").text = str(in_frames)
         ET.SubElement(clipitem, "out").text = str(out_frames)
 
-        file_el = ET.SubElement(clipitem, "file", id=f"file-{idx}")
-        ET.SubElement(file_el, "name").text = clip_name
-        ET.SubElement(file_el, "pathurl").text = Path(media_path).as_uri() if Path(media_path).is_absolute() else media_path
+        if file_id not in defined_file_ids:
+            defined_file_ids.add(file_id)
+            file_el = ET.SubElement(clipitem, "file", id=file_id)
+            ET.SubElement(file_el, "name").text = clip_name
+            ET.SubElement(file_el, "pathurl").text = _format_pathurl(plan_media)
+            _build_rate_el(file_el, timebase, is_ntsc)
+            ET.SubElement(file_el, "duration").text = str(file_dur_frames)
+            f_media = ET.SubElement(file_el, "media")
+            f_video = ET.SubElement(f_media, "video")
+            f_vsc = ET.SubElement(f_video, "samplecharacteristics")
+            ET.SubElement(f_vsc, "width").text = str(width)
+            ET.SubElement(f_vsc, "height").text = str(height)
+            f_audio = ET.SubElement(f_media, "audio")
+            f_asc = ET.SubElement(f_audio, "samplecharacteristics")
+            ET.SubElement(f_asc, "depth").text = "16"
+            ET.SubElement(f_asc, "samplerate").text = "48000"
+        else:
+            ET.SubElement(clipitem, "file", id=file_id)
 
         marker = ET.SubElement(clipitem, "marker")
-        ET.SubElement(marker, "name").text = str(plan["nom_etape"])
+        ET.SubElement(marker, "name").text = str(plan.get("nom_etape", ""))
         ET.SubElement(marker, "comment").text = str(plan.get("note_montage") or plan.get("resume") or "")
         ET.SubElement(marker, "in").text = str(in_frames)
         ET.SubElement(marker, "out").text = str(out_frames)
 
+        # Clip audio lié
+        a_clip = ET.SubElement(audio_track, "clipitem", id=f"clipitem-audio-{idx}")
+        ET.SubElement(a_clip, "name").text = plan_label
+        ET.SubElement(a_clip, "duration").text = str(dur_frames)
+        _build_rate_el(a_clip, timebase, is_ntsc)
+        ET.SubElement(a_clip, "start").text = str(start_frames)
+        ET.SubElement(a_clip, "end").text = str(end_frames)
+        ET.SubElement(a_clip, "in").text = str(in_frames)
+        ET.SubElement(a_clip, "out").text = str(out_frames)
+        ET.SubElement(a_clip, "file", id=file_id)
+        src_track = ET.SubElement(a_clip, "sourcetrack")
+        ET.SubElement(src_track, "mediatype").text = "audio"
+        ET.SubElement(src_track, "trackindex").text = "1"
+
     raw_xml = ET.tostring(root, encoding="utf-8")
     pretty_xml = minidom.parseString(raw_xml).toprettyxml(indent="  ", encoding="utf-8")
+    # Insère <!DOCTYPE xmeml> requis par certains importeurs NLE (Premiere / Resolve / FCP7)
+    header = b'<?xml version="1.0" encoding="utf-8"?>\n'
+    if pretty_xml.startswith(header):
+        pretty_xml = header + b"<!DOCTYPE xmeml>\n" + pretty_xml[len(header):]
     out.write_bytes(pretty_xml)
     return out
 

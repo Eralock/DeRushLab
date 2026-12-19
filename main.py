@@ -87,6 +87,7 @@ from core.ingest import (
 )
 from core.story_engine import (
     STORY_SKELETON_FILENAME,
+    build_multi_project_story_skeleton,
     build_story_skeleton,
     generate_youtube_chapters,
     load_story_arc_preset,
@@ -517,6 +518,7 @@ class DerushWorker(QThread):
         try:
             total_items = len(self.sources)
             last_state: dict[str, Any] = {}
+            completed_dirs: list[str] = []
 
             for item_idx, source in enumerate(self.sources, start=1):
                 prefix = f"[{item_idx}/{total_items}] " if total_items > 1 else ""
@@ -635,8 +637,11 @@ class DerushWorker(QThread):
                     self.log.emit(f"{prefix}[Visuel] {vis_res.get('scene_count', 0)} plans visuels indexés.")
 
                 last_state = load_project_state(project_dir)
+                completed_dirs.append(str(project_dir))
                 self.project_completed.emit(last_state)
 
+            if last_state:
+                last_state["batch_project_dirs"] = completed_dirs
             self.progress.emit(100, "Dérushage & transcription terminés.")
             self.finished_ok.emit(last_state)
         except Exception as exc:
@@ -706,9 +711,11 @@ class StoryWorker(QThread):
         priority_keywords: list[str] | None = None,
         include_broll: bool = True,
         force_deterministic: bool = False,
+        project_dirs: list[str] | None = None,
     ) -> None:
         super().__init__()
         self.project_dir = project_dir
+        self.project_dirs = [str(p) for p in (project_dirs or [project_dir]) if p]
         self.config = copy.deepcopy(config)
         self.story_arc = copy.deepcopy(story_arc)
         self.priority_keywords = list(priority_keywords or [])
@@ -719,14 +726,27 @@ class StoryWorker(QThread):
         try:
             if self.force_deterministic:
                 self.config.setdefault("llm", {})["api_key_env"] = "__DISABLED_FOR_OFFLINE_MODE__"
-            self.log.emit("[StoryEngine] Génération du squelette de pré-montage...")
-            skeleton = build_story_skeleton(
-                self.project_dir,
-                self.config,
-                story_arc=self.story_arc,
-                priority_keywords=self.priority_keywords,
-                include_broll=self.include_broll,
-            )
+            if len(self.project_dirs) > 1:
+                self.log.emit(
+                    f"[StoryEngine] Génération du squelette multi-rushs ({len(self.project_dirs)} vidéos)..."
+                )
+                skeleton = build_multi_project_story_skeleton(
+                    self.project_dirs,
+                    self.config,
+                    output_project_dir=self.project_dir,
+                    story_arc=self.story_arc,
+                    priority_keywords=self.priority_keywords,
+                    include_broll=self.include_broll,
+                )
+            else:
+                self.log.emit("[StoryEngine] Génération du squelette de pré-montage...")
+                skeleton = build_story_skeleton(
+                    self.project_dir,
+                    self.config,
+                    story_arc=self.story_arc,
+                    priority_keywords=self.priority_keywords,
+                    include_broll=self.include_broll,
+                )
             self.log.emit(
                 f"[StoryEngine] Squelette prêt ({skeleton.get('plan_count', 0)} plans, "
                 f"mode={skeleton.get('mode', '')})."
@@ -1036,6 +1056,7 @@ class MainWindow(QMainWindow):
         if raw_ffmpeg and not Path(raw_ffmpeg).is_absolute():
             self.config.setdefault("app", {})["ffmpeg_path"] = str((APP_DIR / raw_ffmpeg).resolve())
         self.current_project_dir: Path | None = None
+        self.batch_project_dirs: list[Path] = []
         self.current_state: dict[str, Any] = {}
         self.current_transcript_segments: list[dict[str, Any]] = []
         self.current_skeleton: dict[str, Any] = {}
@@ -2031,9 +2052,23 @@ class MainWindow(QMainWindow):
         self._refresh_projects_combo()
         if state.get("project_dir"):
             project_dir = Path(state["project_dir"])
+            raw_batch = state.get("batch_project_dirs") or [str(project_dir)]
+            self.batch_project_dirs = [Path(p) for p in raw_batch if Path(p).is_dir()]
+            if not self.batch_project_dirs:
+                self.batch_project_dirs = [project_dir]
             self._load_project(project_dir)
+            if len(self.batch_project_dirs) > 1:
+                self._append_log(
+                    f"[Batch] {len(self.batch_project_dirs)} rushs prêts et combinables pour le squelette."
+                )
+                msg = (
+                    f"{len(self.batch_project_dirs)} rushs traités et prêts pour le squelette combiné.\n"
+                    f"Projet principal :\n{project_dir}"
+                )
+            else:
+                msg = f"Projet prêt dans :\n{project_dir}"
             self._notify_completion("DeRushLab — Terminé", f"Projet prêt : {project_dir.name}")
-            QMessageBox.information(self, "Dérushage terminé", f"Projet prêt dans :\n{project_dir}")
+            QMessageBox.information(self, "Dérushage terminé", msg)
 
     def _on_worker_failed(self, err_msg: str) -> None:
         self._stop_elapsed_timer()
@@ -2518,6 +2553,11 @@ class MainWindow(QMainWindow):
 
         self.btn_generate_skeleton.setEnabled(False)
         self._set_badge(self.lbl_status_story, "Squelette", "En cours")
+        target_dirs = (
+            [str(p) for p in self.batch_project_dirs if p.is_dir()]
+            if len(self.batch_project_dirs) > 1
+            else [str(self.current_project_dir)]
+        )
         worker = StoryWorker(
             str(self.current_project_dir),
             self.config,
@@ -2525,6 +2565,7 @@ class MainWindow(QMainWindow):
             priority_keywords=priority_keywords,
             include_broll=self.chk_include_broll.isChecked(),
             force_deterministic=self.chk_force_deterministic.isChecked(),
+            project_dirs=target_dirs,
         )
         worker.log.connect(self._append_log)
         worker.finished_ok.connect(self._on_story_finished)
@@ -2556,6 +2597,9 @@ class MainWindow(QMainWindow):
                 chk_item.setCheckState(Qt.Checked if plan.get("enabled", True) else Qt.Unchecked)
                 self.table_plans.setItem(row, 0, chk_item)
 
+                resume_txt = str(plan.get("resume", ""))
+                if plan.get("source_name"):
+                    resume_txt = f"[{plan['source_name']}] {resume_txt}"
                 for col, val in (
                     (1, str(plan.get("plan_index", row + 1))),
                     (2, str(plan.get("nom_etape", ""))),
@@ -2563,7 +2607,7 @@ class MainWindow(QMainWindow):
                     (4, str(plan.get("end_tc", ""))),
                     (5, str(plan.get("duree_sec", 0.0))),
                     (6, str(plan.get("score", 0.0))),
-                    (7, str(plan.get("resume", ""))),
+                    (7, resume_txt),
                     (8, str(plan.get("note_montage", ""))),
                 ):
                     item = QTableWidgetItem(val)

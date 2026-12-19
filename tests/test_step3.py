@@ -145,8 +145,10 @@ class TestStep3(unittest.TestCase):
             tree = ET.parse(exported["xml"])
             root = tree.getroot()
             self.assertEqual(root.tag, "xmeml")
-            clipitems = root.findall(".//clipitem")
-            self.assertEqual(len(clipitems), skeleton["plan_count"])
+            video_clipitems = root.findall("./sequence/media/video/track/clipitem")
+            audio_clipitems = root.findall("./sequence/media/audio/track/clipitem")
+            self.assertEqual(len(video_clipitems), skeleton["plan_count"])
+            self.assertEqual(len(audio_clipitems), skeleton["plan_count"])
             self.assertGreater(len(root.findall(".//marker")), 0)
 
     def test_anti_hallucination_with_mocked_llm_and_alerts(self) -> None:

@@ -386,25 +386,27 @@ def _validate_and_materialize_candidates(
             if v_id not in scene_by_id:
                 continue
             scene = scene_by_id[v_id]
-            materialized.append(
-                {
-                    "etape_ordre": ordre,
-                    "nom_etape": etape["nom_etape"],
-                    "segment_ids": [],
-                    "visual_scene_id": v_id,
-                    "is_broll": True,
-                    "start_sec": float(scene["start_sec"]),
-                    "end_sec": float(scene["end_sec"]),
-                    "start_tc": str(scene["start_tc"]),
-                    "end_tc": str(scene["end_tc"]),
-                    "duree_sec": float(scene["duree_sec"]),
-                    "score": round(min(1.0, max(0.0, float(cand.get("score", 0.5)))), 3),
-                    "visual_score": cand.get("visual_score"),
-                    "resume": str(cand.get("resume") or "").strip(),
-                    "note_montage": str(cand.get("note_montage") or "").strip(),
-                    "matched_keywords": [],
-                }
-            )
+            scene_plan: dict[str, Any] = {
+                "etape_ordre": ordre,
+                "nom_etape": etape["nom_etape"],
+                "segment_ids": [],
+                "visual_scene_id": v_id,
+                "is_broll": True,
+                "start_sec": float(scene["start_sec"]),
+                "end_sec": float(scene["end_sec"]),
+                "start_tc": str(scene["start_tc"]),
+                "end_tc": str(scene["end_tc"]),
+                "duree_sec": float(scene["duree_sec"]),
+                "score": round(min(1.0, max(0.0, float(cand.get("score", 0.5)))), 3),
+                "visual_score": cand.get("visual_score"),
+                "resume": str(cand.get("resume") or "").strip(),
+                "note_montage": str(cand.get("note_montage") or "").strip(),
+                "matched_keywords": [],
+            }
+            for meta_key in ("source_project_id", "source_name", "media_path", "_source_order"):
+                if meta_key in scene:
+                    scene_plan[meta_key] = scene[meta_key]
+            materialized.append(scene_plan)
             continue
 
         raw_ids = cand.get("segment_ids") or []
@@ -413,18 +415,27 @@ def _validate_and_materialize_candidates(
             continue
 
         for contiguous_group in _split_contiguous_ids(valid_ids):
-            first_seg = seg_by_id[contiguous_group[0]]
-            last_seg = seg_by_id[contiguous_group[-1]]
-            start_sec = float(first_seg["start_sec"])
-            end_sec = float(last_seg["end_sec"])
-            if end_sec <= start_sec:
-                continue
+            # Ne jamais fusionner deux segments issus de rushs différents
+            subgroups: list[list[int]] = []
+            for sid in contiguous_group:
+                src_key = seg_by_id[sid].get("source_project_id")
+                if not subgroups or seg_by_id[subgroups[-1][-1]].get("source_project_id") != src_key:
+                    subgroups.append([sid])
+                else:
+                    subgroups[-1].append(sid)
 
-            materialized.append(
-                {
+            for group in subgroups:
+                first_seg = seg_by_id[group[0]]
+                last_seg = seg_by_id[group[-1]]
+                start_sec = float(first_seg["start_sec"])
+                end_sec = float(last_seg["end_sec"])
+                if end_sec <= start_sec:
+                    continue
+
+                seg_plan: dict[str, Any] = {
                     "etape_ordre": ordre,
                     "nom_etape": etape["nom_etape"],
-                    "segment_ids": contiguous_group,
+                    "segment_ids": group,
                     "is_broll": False,
                     "start_sec": start_sec,
                     "end_sec": end_sec,
@@ -437,7 +448,10 @@ def _validate_and_materialize_candidates(
                     "note_montage": str(cand.get("note_montage") or "").strip(),
                     "matched_keywords": list(cand.get("matched_keywords") or []),
                 }
-            )
+                for meta_key in ("source_project_id", "source_name", "media_path", "_source_order"):
+                    if meta_key in first_seg:
+                        seg_plan[meta_key] = first_seg[meta_key]
+                materialized.append(seg_plan)
     return materialized
 
 
@@ -488,8 +502,9 @@ def _assemble_timeline(
                 f"({round(stage_duration, 1)}s sélectionnées / {round(budget_sec, 1)}s cibles)."
             )
 
-    selected_plans.sort(key=lambda item: (item["etape_ordre"], item["start_sec"]))
+    selected_plans.sort(key=lambda item: (item["etape_ordre"], int(item.get("_source_order", 0)), item["start_sec"]))
     for idx, plan in enumerate(selected_plans, start=1):
+        plan.pop("_source_order", None)
         plan["plan_index"] = idx
 
     return selected_plans, alertes
@@ -701,6 +716,247 @@ def build_story_skeleton(
                 "arc_id": normalized_arc["arc_id"],
                 "mode": mode,
                 "plan_count": len(plans),
+                "duree_selectionnee_sec": selected_duration,
+                "alertes_count": len(alertes),
+            }
+        },
+    )
+    return skeleton
+
+
+def build_multi_project_story_skeleton(
+    project_dirs: list[str | Path],
+    config: dict[str, Any],
+    *,
+    output_project_dir: str | Path | None = None,
+    story_arc: dict[str, Any] | None = None,
+    arc_id: str | None = None,
+    priority_keywords: list[str] | None = None,
+    include_broll: bool = True,
+    llm_client: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Construit un ``story_skeleton.json`` unique couvrant l'ensemble des rushs fournis."""
+    dirs = [Path(p) for p in project_dirs if p]
+    if not dirs:
+        raise StoryEngineError("Aucun dossier de projet fourni pour le squelette multi-rushs.")
+    if len(dirs) == 1:
+        return build_story_skeleton(
+            dirs[0],
+            config,
+            story_arc=story_arc,
+            arc_id=arc_id,
+            priority_keywords=priority_keywords,
+            include_broll=include_broll,
+            llm_client=llm_client,
+        )
+
+    out_project_path = Path(output_project_dir) if output_project_dir else dirs[-1]
+
+    combined_segments: list[dict[str, Any]] = []
+    combined_visual_scenes: list[dict[str, Any]] = []
+    source_projects_meta: list[dict[str, Any]] = []
+    next_seg_id = 1
+    next_scene_id = 1
+    max_rush_duration = 0.0
+
+    for src_order, p_dir in enumerate(dirs):
+        index_path = p_dir / TRANSCRIPT_INDEX_FILENAME
+        if not index_path.is_file():
+            raise FileNotFoundError(f"Index de transcription introuvable : {index_path}")
+
+        with index_path.open("r", encoding="utf-8") as handle:
+            t_data = json.load(handle)
+
+        p_state = load_project_state(p_dir)
+        pid = str(p_state.get("project_id") or p_dir.name)
+        media_path = str(p_state.get("source", {}).get("media_path") or "")
+        source_name = Path(media_path).name if media_path else pid
+
+        p_segments = t_data.get("segments") or []
+        for seg in p_segments:
+            remapped = dict(seg)
+            remapped["orig_segment_id"] = int(seg["segment_id"])
+            remapped["segment_id"] = next_seg_id
+            remapped["source_project_id"] = pid
+            remapped["source_name"] = source_name
+            remapped["media_path"] = media_path
+            remapped["_source_order"] = src_order
+            next_seg_id += 1
+            combined_segments.append(remapped)
+            max_rush_duration = max(max_rush_duration, float(remapped.get("end_sec", 0.0)))
+
+        vis_path = p_dir / VISUAL_INDEX_FILENAME
+        if vis_path.is_file():
+            with vis_path.open("r", encoding="utf-8") as handle:
+                v_scenes = json.load(handle).get("scenes") or []
+            for scene in v_scenes:
+                v_remapped = dict(scene)
+                v_remapped["orig_scene_id"] = int(scene["scene_id"])
+                v_remapped["scene_id"] = next_scene_id
+                v_remapped["source_project_id"] = pid
+                v_remapped["source_name"] = source_name
+                v_remapped["media_path"] = media_path
+                v_remapped["_source_order"] = src_order
+                next_scene_id += 1
+                combined_visual_scenes.append(v_remapped)
+
+        source_projects_meta.append(
+            {
+                "project_id": pid,
+                "project_dir": str(p_dir.resolve()),
+                "media_path": media_path,
+                "source_name": source_name,
+                "segment_count": len(p_segments),
+            }
+        )
+
+    if not combined_segments:
+        raise StoryEngineError("Aucun segment de transcription trouvé dans les rushs sélectionnés.")
+
+    se_cfg = config.get("story_engine", {})
+    default_target_sec = float(se_cfg.get("target_duration_sec", 180.0))
+    if story_arc is None:
+        templates_path = Path(se_cfg.get("templates_path", "templates/story_arcs.json"))
+        if not templates_path.is_absolute() and not templates_path.is_file():
+            candidate = out_project_path.parent.parent / templates_path
+            if candidate.is_file():
+                templates_path = candidate
+        chosen_arc_id = arc_id or str(se_cfg.get("default_arc", "documentary_classic"))
+        story_arc = load_story_arc_preset(templates_path, chosen_arc_id)
+
+    normalized_arc = normalize_story_arc(
+        story_arc, default_target_duration_sec=default_target_sec
+    )
+    etapes = normalized_arc["etapes"]
+
+    max_per_batch = int(se_cfg.get("max_segments_per_batch", 120))
+    overlap = int(se_cfg.get("batch_overlap_segments", 10))
+    min_clip_sec = float(se_cfg.get("min_clip_duration_sec", 2.0))
+    max_clip_sec = float(se_cfg.get("max_clip_duration_sec", 20.0))
+
+    batches = create_segment_batches(
+        combined_segments,
+        max_segments_per_batch=max_per_batch,
+        overlap_segments=overlap,
+    )
+
+    llm_cfg = config.get("llm", {})
+    api_key_env = str(llm_cfg.get("api_key_env", "OPENAI_API_KEY"))
+    api_key = os.environ.get(api_key_env, "").strip()
+    kw_list = [k.strip() for k in (priority_keywords or []) if k.strip()]
+
+    raw_candidates: list[dict[str, Any]] = []
+    mode = "deterministic"
+
+    if llm_client is not None:
+        mode = "llm"
+        for batch_idx, batch in enumerate(batches, start=1):
+            payload = {
+                "batch_index": batch_idx,
+                "total_batches": len(batches),
+                "etapes": etapes,
+                "priority_keywords": kw_list,
+                "segments": batch,
+            }
+            raw_candidates.extend(llm_client(payload))
+    elif api_key:
+        mode = "llm"
+        for batch_idx, batch in enumerate(batches, start=1):
+            payload = {
+                "batch_index": batch_idx,
+                "total_batches": len(batches),
+                "etapes": etapes,
+                "priority_keywords": kw_list,
+                "segments": batch,
+            }
+            raw_candidates.extend(_call_openai_compatible_llm(payload, llm_cfg, api_key))
+    else:
+        # Score déterministe par rush pour préserver les ratios début/milieu/fin de chaque vidéo
+        for src_meta in source_projects_meta:
+            pid = src_meta["project_id"]
+            p_segs = [s for s in combined_segments if s.get("source_project_id") == pid]
+            if not p_segs:
+                continue
+            p_dur = max((float(s["end_sec"]) for s in p_segs), default=0.0)
+            p_vis = [v for v in combined_visual_scenes if v.get("source_project_id") == pid]
+            for batch in create_segment_batches(
+                p_segs,
+                max_segments_per_batch=max_per_batch,
+                overlap_segments=overlap,
+            ):
+                raw_candidates.extend(
+                    _score_batch_deterministically(
+                        batch,
+                        etapes,
+                        total_duration_sec=p_dur or max_rush_duration,
+                        min_clip_sec=min_clip_sec,
+                        max_clip_sec=max_clip_sec,
+                        silences=[],
+                        priority_keywords=kw_list,
+                        visual_scenes=p_vis,
+                    )
+                )
+
+    if include_broll and combined_visual_scenes:
+        for src_meta in source_projects_meta:
+            pid = src_meta["project_id"]
+            p_segs = [s for s in combined_segments if s.get("source_project_id") == pid]
+            p_vis = [v for v in combined_visual_scenes if v.get("source_project_id") == pid]
+            if not p_vis:
+                continue
+            p_dur = max((float(s["end_sec"]) for s in p_segs), default=0.0) or max_rush_duration
+            raw_candidates.extend(
+                _build_broll_candidates(
+                    p_vis,
+                    p_segs,
+                    etapes,
+                    total_duration_sec=p_dur,
+                )
+            )
+
+    seg_by_id = {int(s["segment_id"]): s for s in combined_segments}
+    etape_by_ordre = {int(e["ordre"]): e for e in etapes}
+    scene_by_id = {int(vs["scene_id"]): vs for vs in combined_visual_scenes}
+    valid_candidates = _validate_and_materialize_candidates(
+        raw_candidates, seg_by_id, etape_by_ordre, scene_by_id=scene_by_id
+    )
+
+    plans, alertes = _assemble_timeline(
+        valid_candidates, etapes, normalized_arc["duree_cible_sec"]
+    )
+    selected_duration = round(sum(float(p["duree_sec"]) for p in plans), 3)
+    state = load_project_state(out_project_path)
+
+    skeleton = {
+        "project_id": state.get("project_id", out_project_path.name),
+        "titre_projet": normalized_arc["titre_projet"],
+        "arc_id": normalized_arc["arc_id"],
+        "mode": mode,
+        "priority_keywords": kw_list,
+        "batch_count": len(batches),
+        "source_projects": source_projects_meta,
+        "duree_cible_sec": normalized_arc["duree_cible_sec"],
+        "duree_selectionnee_sec": selected_duration,
+        "plan_count": len(plans),
+        "etapes": etapes,
+        "plans": plans,
+        "alertes": alertes,
+    }
+    skeleton["youtube"] = generate_youtube_chapters(skeleton)
+
+    skeleton_path = out_project_path / STORY_SKELETON_FILENAME
+    atomic_write_json(skeleton_path, skeleton)
+
+    update_project_state(
+        out_project_path,
+        steps_patch={"story_structured": True},
+        section_updates={
+            "story_engine": {
+                "story_skeleton_path": str(skeleton_path.resolve()),
+                "arc_id": normalized_arc["arc_id"],
+                "mode": mode,
+                "plan_count": len(plans),
+                "source_projects_count": len(source_projects_meta),
                 "duree_selectionnee_sec": selected_duration,
                 "alertes_count": len(alertes),
             }
