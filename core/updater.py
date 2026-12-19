@@ -185,6 +185,10 @@ def launch_installer(installer_path: Path) -> None:
 
 
 RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.10": [
+        "Onglet 3 (Fil Rouge) : la colonne « Part durée (%) » est remplacée par « Durée (min) » avec conversion automatique.",
+        "Saisie directe des minutes par étape (virgule ou point acceptés), la durée cible totale s'adapte automatiquement.",
+    ],
     "0.2.9": [
         "Correction du lien audio XML dans Premiere Pro / DaVinci Resolve pour les rushs multi-canaux (ex. OBS 6 canaux, 5.1, etc.).",
         "Détection automatique via ffprobe du nombre réel de canaux audio, du nombre de pistes, du taux d'échantillonnage et de la résolution (sans limite de pistes).",

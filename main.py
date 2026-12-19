@@ -1396,7 +1396,7 @@ class MainWindow(QMainWindow):
         self.table_steps = QTableWidget(0, 5)
         self.table_steps.setAlternatingRowColors(True)
         self.table_steps.setHorizontalHeaderLabels(
-            ["Ordre", "Nom étape", "Objectif narratif", "Critères sélection", "Part durée (%)"]
+            ["Ordre", "Nom étape", "Objectif narratif", "Critères sélection", "Durée (min)"]
         )
         self.table_steps.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         card_layout.addWidget(self.table_steps, stretch=1)
@@ -2360,7 +2360,13 @@ class MainWindow(QMainWindow):
         self.table_steps.setItem(row, 2, QTableWidgetItem(str(step.get("objectif_narratif", ""))))
         crit = ", ".join(str(c) for c in step.get("criteres_selection", []))
         self.table_steps.setItem(row, 3, QTableWidgetItem(crit))
-        self.table_steps.setItem(row, 4, QTableWidgetItem(str(step.get("part_duree_pct", 20.0))))
+        if "duree_minutes" in step:
+            mins = float(step["duree_minutes"])
+        else:
+            target_min = float(self.spin_target_minutes.value() or 1.0)
+            pct = float(step.get("part_duree_pct", 20.0))
+            mins = round((pct / 100.0) * target_min, 2)
+        self.table_steps.setItem(row, 4, QTableWidgetItem(f"{mins:g}"))
 
     def _on_add_story_step(self) -> None:
         next_ordre = self.table_steps.rowCount() + 1
@@ -2370,7 +2376,7 @@ class MainWindow(QMainWindow):
                 "nom_etape": f"Nouvelle étape {next_ordre}",
                 "objectif_narratif": "",
                 "criteres_selection": [],
-                "part_duree_pct": 20.0,
+                "duree_minutes": 2.0,
             }
         )
 
@@ -2380,26 +2386,39 @@ class MainWindow(QMainWindow):
             self.table_steps.removeRow(row)
 
     def _collect_custom_story_arc(self) -> dict[str, Any]:
-        etapes = []
+        raw_etapes: list[dict[str, Any]] = []
+        total_min = 0.0
         for row in range(self.table_steps.rowCount()):
             ordre_txt = self.table_steps.item(row, 0).text() if self.table_steps.item(row, 0) else str(row + 1)
             nom = self.table_steps.item(row, 1).text() if self.table_steps.item(row, 1) else f"Étape {row + 1}"
             obj = self.table_steps.item(row, 2).text() if self.table_steps.item(row, 2) else ""
             crit_txt = self.table_steps.item(row, 3).text() if self.table_steps.item(row, 3) else ""
-            pct_txt = self.table_steps.item(row, 4).text() if self.table_steps.item(row, 4) else "20"
-            etapes.append(
+            min_txt = self.table_steps.item(row, 4).text() if self.table_steps.item(row, 4) else "1"
+            try:
+                mins = max(0.0, float(min_txt.strip().replace(",", ".")))
+            except ValueError:
+                mins = 0.0
+            total_min += mins
+            raw_etapes.append(
                 {
                     "ordre": int(float(ordre_txt)),
                     "nom_etape": nom.strip(),
                     "objectif_narratif": obj.strip(),
                     "criteres_selection": [c.strip() for c in crit_txt.split(",") if c.strip()],
-                    "part_duree_pct": float(pct_txt),
+                    "_mins": mins,
                 }
             )
+        if total_min <= 0.0:
+            total_min = float(self.spin_target_minutes.value() or 1.0)
+        etapes = []
+        for item in raw_etapes:
+            mins = float(item.pop("_mins"))
+            item["part_duree_pct"] = round((mins / total_min) * 100.0, 2) if total_min > 0 else 0.0
+            etapes.append(item)
         return {
             "arc_id": str(self.combo_arc_preset.currentData() or "custom"),
             "titre_projet": self.edit_story_title.text().strip() or "Projet Vidéo",
-            "duree_cible_minutes": self.spin_target_minutes.value(),
+            "duree_cible_minutes": round(total_min, 2),
             "etapes": etapes,
         }
 
