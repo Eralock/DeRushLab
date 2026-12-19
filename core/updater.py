@@ -185,6 +185,10 @@ def launch_installer(installer_path: Path) -> None:
 
 
 RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.9": [
+        "Correction du lien audio XML dans Premiere Pro / DaVinci Resolve pour les rushs multi-canaux (ex. OBS 6 canaux, 5.1, etc.).",
+        "Détection automatique via ffprobe du nombre réel de canaux audio, du nombre de pistes, du taux d'échantillonnage et de la résolution (sans limite de pistes).",
+    ],
     "0.2.8": [
         "Dossier d'export par défaut déplacé vers Documents\\DeRushLab\\exports (plus visible que le dossier d'installation).",
         "Vérification automatique que chaque fichier exporté existe et n'est pas vide avant d'afficher « Export terminé ».",

@@ -7,6 +7,7 @@ Génère les fichiers d'échange dans ``export.output_dir`` à partir de
 from __future__ import annotations
 
 import json
+import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -205,12 +206,83 @@ def _format_pathurl(media_path: str) -> str:
     return media_path
 
 
+def _probe_media_xml_specs(
+    media_path: str,
+    source_info: dict[str, Any],
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Détecte les vraies specs vidéo/audio (notamment ``channelcount`` total) via ffprobe."""
+    meta = source_info.get("metadata", {}) if isinstance(source_info, dict) else {}
+    video_meta = meta.get("video") or {}
+    audio_meta = meta.get("audio") or {}
+
+    specs: dict[str, Any] = {
+        "width": int(source_info.get("width") or video_meta.get("width") or 1920),
+        "height": int(source_info.get("height") or video_meta.get("height") or 1080),
+        "duration_sec": float(source_info.get("duration_sec") or meta.get("duration_sec") or 0.0),
+        "audio_channels": int(audio_meta.get("channels") or 2),
+        "sample_rate": int(audio_meta.get("sample_rate") or 48000),
+        "audio_stream_count": 1,
+    }
+
+    p = Path(media_path)
+    if not p.is_file():
+        return specs
+
+    try:
+        _, ffprobe_bin = resolve_ffmpeg_binaries(config)
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_streams",
+                "-show_format",
+                str(p),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return specs
+        data = json.loads(proc.stdout)
+        streams = data.get("streams") or []
+        v_streams = [s for s in streams if s.get("codec_type") == "video"]
+        a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+
+        if v_streams:
+            if v_streams[0].get("width"):
+                specs["width"] = int(v_streams[0]["width"])
+            if v_streams[0].get("height"):
+                specs["height"] = int(v_streams[0]["height"])
+        if a_streams:
+            total_ch = sum(max(1, int(s.get("channels") or 1)) for s in a_streams)
+            specs["audio_channels"] = total_ch
+            specs["audio_stream_count"] = len(a_streams)
+            if a_streams[0].get("sample_rate"):
+                specs["sample_rate"] = int(a_streams[0]["sample_rate"])
+        else:
+            specs["audio_channels"] = 0
+            specs["audio_stream_count"] = 0
+        fmt_dur = (data.get("format") or {}).get("duration")
+        if fmt_dur:
+            specs["duration_sec"] = float(fmt_dur)
+    except Exception:
+        pass
+    return specs
+
+
 def export_xml(
     skeleton: dict[str, Any],
     state: dict[str, Any],
     output_path: str | Path,
     *,
     fps: float = 25.0,
+    config: dict[str, Any] | None = None,
 ) -> Path:
     """Exporte la timeline au format XML montage (``<xmeml version="4">`` compatible Premiere/Resolve)."""
     out = Path(output_path)
@@ -221,20 +293,23 @@ def export_xml(
 
     source_info = state.get("source", {}) if isinstance(state, dict) else {}
     default_media_path = str(source_info.get("media_path") or "source_clip.mp4")
-    default_dur_sec = float(source_info.get("duration_sec") or 0.0)
-    width = int(source_info.get("width") or 1920)
-    height = int(source_info.get("height") or 1080)
 
     plans = skeleton.get("plans") or []
     rec_cursor_frames = 0
     clip_entries: list[tuple[int, dict[str, Any], str, int, int, int, int, int]] = []
     file_ids: dict[str, str] = {}
+    file_specs: dict[str, dict[str, Any]] = {}
     file_max_out: dict[str, int] = {}
 
     for idx, plan in enumerate(plans, start=1):
         plan_media = str(plan.get("media_path") or default_media_path)
         if plan_media not in file_ids:
             file_ids[plan_media] = f"file-{len(file_ids) + 1}"
+            file_specs[plan_media] = _probe_media_xml_specs(
+                plan_media,
+                source_info if plan_media == default_media_path else {},
+                config=config,
+            )
         in_frames = _seconds_to_frames(float(plan["start_sec"]), fps)
         out_frames = _seconds_to_frames(float(plan["end_sec"]), fps)
         dur_frames = max(1, out_frames - in_frames)
@@ -244,6 +319,17 @@ def export_xml(
         rec_cursor_frames = end_frames
         file_max_out[plan_media] = max(file_max_out.get(plan_media, 0), out_frames)
         clip_entries.append((idx, plan, plan_media, in_frames, out_frames, dur_frames, start_frames, end_frames))
+
+    default_specs = file_specs.get(default_media_path) or _probe_media_xml_specs(
+        default_media_path, source_info, config=config
+    )
+    seq_width = int(default_specs["width"])
+    seq_height = int(default_specs["height"])
+    seq_samplerate = int(default_specs["sample_rate"])
+    max_audio_tracks = max(
+        (int(sp["audio_stream_count"]) for sp in file_specs.values()),
+        default=1,
+    )
 
     total_dur_frames = rec_cursor_frames or _seconds_to_frames(
         float(skeleton.get("duree_selectionnee_sec", 0.0)), fps
@@ -260,21 +346,27 @@ def export_xml(
     v_format = ET.SubElement(video, "format")
     v_sc = ET.SubElement(v_format, "samplecharacteristics")
     _build_rate_el(v_sc, timebase, is_ntsc)
-    ET.SubElement(v_sc, "width").text = str(width)
-    ET.SubElement(v_sc, "height").text = str(height)
+    ET.SubElement(v_sc, "width").text = str(seq_width)
+    ET.SubElement(v_sc, "height").text = str(seq_height)
     video_track = ET.SubElement(video, "track")
 
     audio = ET.SubElement(media, "audio")
-    audio_track = ET.SubElement(audio, "track")
+    if max_audio_tracks > 0:
+        a_format = ET.SubElement(audio, "format")
+        a_sc = ET.SubElement(a_format, "samplecharacteristics")
+        ET.SubElement(a_sc, "depth").text = "16"
+        ET.SubElement(a_sc, "samplerate").text = str(seq_samplerate)
+    audio_tracks = [ET.SubElement(audio, "track") for _ in range(max_audio_tracks)]
 
     defined_file_ids: set[str] = set()
     for idx, plan, plan_media, in_frames, out_frames, dur_frames, start_frames, end_frames in clip_entries:
         clip_name = Path(plan_media).name
         file_id = file_ids[plan_media]
+        sp = file_specs[plan_media]
         plan_label = f"{plan.get('nom_etape', 'Plan')} - Plan {plan.get('plan_index', idx)}"
         file_dur_frames = max(
             file_max_out.get(plan_media, out_frames),
-            _seconds_to_frames(default_dur_sec, fps) if plan_media == default_media_path else out_frames,
+            _seconds_to_frames(float(sp["duration_sec"]), fps),
         )
 
         # Clip vidéo
@@ -297,12 +389,14 @@ def export_xml(
             f_media = ET.SubElement(file_el, "media")
             f_video = ET.SubElement(f_media, "video")
             f_vsc = ET.SubElement(f_video, "samplecharacteristics")
-            ET.SubElement(f_vsc, "width").text = str(width)
-            ET.SubElement(f_vsc, "height").text = str(height)
-            f_audio = ET.SubElement(f_media, "audio")
-            f_asc = ET.SubElement(f_audio, "samplecharacteristics")
-            ET.SubElement(f_asc, "depth").text = "16"
-            ET.SubElement(f_asc, "samplerate").text = "48000"
+            ET.SubElement(f_vsc, "width").text = str(sp["width"])
+            ET.SubElement(f_vsc, "height").text = str(sp["height"])
+            if int(sp["audio_channels"]) > 0:
+                f_audio = ET.SubElement(f_media, "audio")
+                ET.SubElement(f_audio, "channelcount").text = str(sp["audio_channels"])
+                f_asc = ET.SubElement(f_audio, "samplecharacteristics")
+                ET.SubElement(f_asc, "depth").text = "16"
+                ET.SubElement(f_asc, "samplerate").text = str(sp["sample_rate"])
         else:
             ET.SubElement(clipitem, "file", id=file_id)
 
@@ -312,19 +406,20 @@ def export_xml(
         ET.SubElement(marker, "in").text = str(in_frames)
         ET.SubElement(marker, "out").text = str(out_frames)
 
-        # Clip audio lié
-        a_clip = ET.SubElement(audio_track, "clipitem", id=f"clipitem-audio-{idx}")
-        ET.SubElement(a_clip, "name").text = plan_label
-        ET.SubElement(a_clip, "duration").text = str(dur_frames)
-        _build_rate_el(a_clip, timebase, is_ntsc)
-        ET.SubElement(a_clip, "start").text = str(start_frames)
-        ET.SubElement(a_clip, "end").text = str(end_frames)
-        ET.SubElement(a_clip, "in").text = str(in_frames)
-        ET.SubElement(a_clip, "out").text = str(out_frames)
-        ET.SubElement(a_clip, "file", id=file_id)
-        src_track = ET.SubElement(a_clip, "sourcetrack")
-        ET.SubElement(src_track, "mediatype").text = "audio"
-        ET.SubElement(src_track, "trackindex").text = "1"
+        # Clips audio liés (une piste par flux audio du fichier source)
+        for t_idx in range(1, int(sp["audio_stream_count"]) + 1):
+            a_clip = ET.SubElement(audio_tracks[t_idx - 1], "clipitem", id=f"clipitem-audio-{idx}-t{t_idx}")
+            ET.SubElement(a_clip, "name").text = plan_label
+            ET.SubElement(a_clip, "duration").text = str(dur_frames)
+            _build_rate_el(a_clip, timebase, is_ntsc)
+            ET.SubElement(a_clip, "start").text = str(start_frames)
+            ET.SubElement(a_clip, "end").text = str(end_frames)
+            ET.SubElement(a_clip, "in").text = str(in_frames)
+            ET.SubElement(a_clip, "out").text = str(out_frames)
+            ET.SubElement(a_clip, "file", id=file_id)
+            src_track = ET.SubElement(a_clip, "sourcetrack")
+            ET.SubElement(src_track, "mediatype").text = "audio"
+            ET.SubElement(src_track, "trackindex").text = str(t_idx)
 
     raw_xml = ET.tostring(root, encoding="utf-8")
     pretty_xml = minidom.parseString(raw_xml).toprettyxml(indent="  ", encoding="utf-8")
@@ -603,7 +698,9 @@ def export_all(
         elif fmt_lower == "edl" and skeleton is not None:
             exported["edl"] = export_edl(skeleton, state, target_dir / f"{project_id}_timeline.edl", fps=fps)
         elif fmt_lower in ("xml", "fcpxml") and skeleton is not None:
-            exported["xml"] = export_xml(skeleton, state, target_dir / f"{project_id}_timeline.xml", fps=fps)
+            exported["xml"] = export_xml(
+                skeleton, state, target_dir / f"{project_id}_timeline.xml", fps=fps, config=config
+            )
         elif fmt_lower == "youtube" and skeleton is not None:
             exported["youtube"] = export_youtube_txt(skeleton, target_dir / f"{project_id}_youtube.txt")
         elif fmt_lower in ("srt", "vtt"):
@@ -611,7 +708,9 @@ def export_all(
         elif fmt_lower == "jumpcut_edl" and jump_skel is not None:
             exported["jumpcut_edl"] = export_edl(jump_skel, state, target_dir / f"{project_id}_jumpcut.edl", fps=fps)
         elif fmt_lower == "jumpcut_xml" and jump_skel is not None:
-            exported["jumpcut_xml"] = export_xml(jump_skel, state, target_dir / f"{project_id}_jumpcut.xml", fps=fps)
+            exported["jumpcut_xml"] = export_xml(
+                jump_skel, state, target_dir / f"{project_id}_jumpcut.xml", fps=fps, config=config
+            )
         else:
             raise ExportError(f"Format d'export non supporté : '{fmt}'")
 
