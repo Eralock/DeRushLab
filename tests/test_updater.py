@@ -18,8 +18,11 @@ if str(APP_ROOT) not in sys.path:
 from core.updater import (
     check_latest_release,
     download_update_installer,
+    get_changelog_for_version,
     is_newer_version,
+    load_user_prefs,
     parse_version_tuple,
+    save_user_prefs,
     select_installer_asset,
 )
 
@@ -110,6 +113,20 @@ class TestUpdater(unittest.TestCase):
                         cancel_event=cancel,
                     )
             self.assertFalse((dest_dir / "Cancelled.exe.part").exists())
+
+    def test_user_prefs_and_changelog(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_file = Path(tmp) / "user_prefs.json"
+            self.assertEqual(load_user_prefs(prefs_file), {})
+            save_user_prefs({"last_seen_version": "0.2.6", "font_size": "large"}, prefs_file)
+            loaded = load_user_prefs(prefs_file)
+            self.assertEqual(loaded["last_seen_version"], "0.2.6")
+            self.assertEqual(loaded["font_size"], "large")
+
+        built_in = get_changelog_for_version("0.2.7")
+        self.assertIn("police", built_in.lower())
+        custom = get_changelog_for_version("9.9.9", "Correctif personnalisé")
+        self.assertEqual(custom, "Correctif personnalisé")
 
 
 if __name__ == "__main__":

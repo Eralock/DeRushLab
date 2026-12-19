@@ -99,7 +99,11 @@ from core.updater import (
     ReleaseInfo,
     check_latest_release,
     download_update_installer,
+    get_changelog_for_version,
+    is_newer_version,
     launch_installer,
+    load_user_prefs,
+    save_user_prefs,
 )
 from core.visual_analyzer import analyze_video_visuals
 
@@ -148,6 +152,26 @@ MODEL_SPEED_FACTORS: dict[str, tuple[float, float, float]] = {
     "large-v3": (1.50, 2.50, 0.12),
     "large-v3-turbo": (0.45, 0.80, 0.05),
 }
+
+FONT_SIZE_PRESETS: tuple[tuple[str, str, int], ...] = (
+    ("small", "Petite", 11),
+    ("normal", "Normale", 13),
+    ("large", "Grande", 16),
+)
+
+
+def build_studio_qss(base_px: int = 13) -> str:
+    """Retourne la feuille de style Studio NLE adaptée à la taille de police choisie."""
+    sub_px = max(10, base_px - 2)
+    title_px = base_px + 2
+    brand_px = base_px + 5
+    return (
+        STUDIO_NLE_QSS
+        .replace("font-size: 13px;", f"font-size: {base_px}px;")
+        .replace("font-size: 18px;", f"font-size: {brand_px}px;")
+        .replace("font-size: 11px;", f"font-size: {sub_px}px;")
+        .replace("font-size: 15px;", f"font-size: {title_px}px;")
+    )
 
 STUDIO_NLE_QSS = """
 QMainWindow, QWidget {
@@ -1088,9 +1112,12 @@ class MainWindow(QMainWindow):
 
         self.resize(1260, 830)
         self.setAcceptDrops(True)
+        self._user_prefs = load_user_prefs()
         self.setStyleSheet(STUDIO_NLE_QSS)
 
         self._build_ui(version)
+        saved_font_key = str(self._user_prefs.get("font_size") or "normal")
+        self._apply_font_size(saved_font_key, persist=False)
         self._refresh_projects_combo()
         self._load_story_arc_presets()
         QTimer.singleShot(250, self._start_hw_scan)
@@ -1225,6 +1252,19 @@ class MainWindow(QMainWindow):
             lbl.setStyleSheet("color: #9CA3AF; font-size: 12px;")
             status_layout.addWidget(lbl)
         sb_layout.addWidget(status_card)
+
+        font_row = QHBoxLayout()
+        font_row.setSpacing(6)
+        lbl_font = QLabel("Police :")
+        lbl_font.setStyleSheet("color: #9CA3AF; font-size: 12px;")
+        self.combo_font_size = QComboBox()
+        for key, label, _px in FONT_SIZE_PRESETS:
+            self.combo_font_size.addItem(label, key)
+        self.combo_font_size.setCurrentIndex(1)
+        self.combo_font_size.currentIndexChanged.connect(self._on_font_size_changed)
+        font_row.addWidget(lbl_font)
+        font_row.addWidget(self.combo_font_size, stretch=1)
+        sb_layout.addLayout(font_row)
 
         self.btn_hw_diag = QPushButton("Diagnostic PC / GPU")
         self.btn_hw_diag.clicked.connect(self._on_open_hw_dialog)
@@ -2369,6 +2409,9 @@ class MainWindow(QMainWindow):
                 lbl_update_status.setStyleSheet("font-size: 12px; color: #10B981;")
                 lbl_update_status.setText("Téléchargement terminé. Lancement de l'installateur...")
                 try:
+                    if info.notes:
+                        self._user_prefs["pending_update_notes"] = info.notes
+                        save_user_prefs(self._user_prefs)
                     launch_installer(Path(installer_path_str))
                     dlg.accept()
                     self.close()
@@ -2746,6 +2789,82 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Export terminé", "\n".join(lines))
 
 
+    def _on_font_size_changed(self) -> None:
+        key = str(self.combo_font_size.currentData() or "normal")
+        self._apply_font_size(key, persist=True)
+
+    def _apply_font_size(self, size_key: str, *, persist: bool = True) -> None:
+        preset = next((p for p in FONT_SIZE_PRESETS if p[0] == size_key), FONT_SIZE_PRESETS[1])
+        key, _label, base_px = preset
+        small_px = max(10, base_px - 1)
+        self.setStyleSheet(build_studio_qss(base_px))
+        if hasattr(self, "txt_logs"):
+            self.txt_logs.setStyleSheet(f"font-family: Consolas, monospace; font-size: {small_px}px;")
+        if hasattr(self, "lbl_active_project"):
+            self.lbl_active_project.setStyleSheet(f"color: #9CA3AF; font-size: {max(10, base_px - 2)}px;")
+        for attr in ("lbl_search_count", "lbl_export_result"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(f"color: #9CA3AF; font-size: {small_px}px;")
+        if hasattr(self, "lbl_time_estimate"):
+            self.lbl_time_estimate.setStyleSheet(
+                f"color: #93C5FD; font-size: {small_px}px; font-weight: 500;"
+            )
+        if hasattr(self, "combo_font_size"):
+            idx = self.combo_font_size.findData(key)
+            if idx >= 0 and self.combo_font_size.currentIndex() != idx:
+                self.combo_font_size.blockSignals(True)
+                self.combo_font_size.setCurrentIndex(idx)
+                self.combo_font_size.blockSignals(False)
+        if persist:
+            self._user_prefs["font_size"] = key
+            save_user_prefs(self._user_prefs)
+
+    def _check_post_update_notice(self) -> None:
+        current_version = str(self.config.get("app", {}).get("version", "0.2.0")).strip()
+        last_seen = str(self._user_prefs.get("last_seen_version") or "").strip()
+        pending_notes = str(self._user_prefs.get("pending_update_notes") or "").strip()
+
+        if not last_seen:
+            self._user_prefs["last_seen_version"] = current_version
+            save_user_prefs(self._user_prefs)
+            return
+
+        if is_newer_version(current_version, last_seen):
+            notes_text = get_changelog_for_version(current_version, pending_notes)
+            self._user_prefs["last_seen_version"] = current_version
+            self._user_prefs.pop("pending_update_notes", None)
+            save_user_prefs(self._user_prefs)
+            self._show_whats_new_dialog(current_version, notes_text)
+
+    def _show_whats_new_dialog(self, version: str, notes: str) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Mise à jour réussie — DeRushLab v{version}")
+        dlg.setMinimumSize(460, 300)
+        layout = QVBoxLayout(dlg)
+        layout.setSpacing(10)
+
+        lbl_head = QLabel(f"DeRushLab a bien été mis à jour en v{version} !")
+        lbl_head.setStyleSheet("font-size: 16px; font-weight: 700; color: #10B981;")
+        layout.addWidget(lbl_head)
+
+        lbl_sub = QLabel("Nouveautés et correctifs inclus dans cette version :")
+        lbl_sub.setStyleSheet("color: #E5E7EB;")
+        layout.addWidget(lbl_sub)
+
+        txt_notes = QPlainTextEdit()
+        txt_notes.setReadOnly(True)
+        txt_notes.setPlainText(notes)
+        layout.addWidget(txt_notes, stretch=1)
+
+        btn_ok = QPushButton("Compris")
+        btn_ok.setObjectName("PrimaryButton")
+        btn_ok.setFixedWidth(140)
+        btn_ok.clicked.connect(dlg.accept)
+        layout.addWidget(btn_ok, alignment=Qt.AlignRight)
+        dlg.exec()
+
+
 def main() -> None:
     """Lance l'application desktop PySide6 avec animation de démarrage."""
     app = QApplication(sys.argv)
@@ -2753,7 +2872,12 @@ def main() -> None:
     logo_path = window._resolve_asset_path("assets/derushlab.png")
     version = str(window.config.get("app", {}).get("version", "0.2.0"))
     splash = SplashScreen(logo_path, version)
-    splash.finished.connect(window.show)
+
+    def _after_splash() -> None:
+        window.show()
+        QTimer.singleShot(350, window._check_post_update_notice)
+
+    splash.finished.connect(_after_splash)
     splash.start()
     sys.exit(app.exec())
 

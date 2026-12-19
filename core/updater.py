@@ -182,3 +182,65 @@ def launch_installer(installer_path: Path) -> None:
         os.startfile(path_str)  # noqa: S606
     else:
         subprocess.Popen([path_str])
+
+
+RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.7": [
+        "Message automatique « Mise à jour réussie » affiché après chaque mise à jour avec la liste des ajouts et correctifs.",
+        "Ajout de 3 tailles de police dans la barre latérale (Petite / Normale / Grande), mémorisées entre les sessions.",
+        "Un seul installateur complet (DeRushLab_Setup_vX.Y.Z.exe) désormais utilisé aussi pour la mise à jour auto GitHub.",
+    ],
+    "0.2.6": [
+        "Correction de l'export XML (<xmeml version=\"4\"> complet avec piste audio, <rate> et fichiers dédupliqués).",
+        "Support multi-rushs dans l'étape Squelette (toutes les vidéos analysées sont combinées ensemble).",
+    ],
+    "0.2.5": [
+        "Correction du chemin ffmpeg_path : détection automatique du dossier ffmpeg/ embarqué et repli sur PATH.",
+    ],
+    "0.2.4": [
+        "Ajout du bouton de mise à jour automatique depuis GitHub dans la fenêtre Crédits.",
+    ],
+}
+
+
+def get_user_prefs_path() -> Path:
+    """Retourne le chemin du fichier de préférences utilisateur persistant entre les mises à jour."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "DeRushLab" / "user_prefs.json"
+
+
+def load_user_prefs(prefs_path: Optional[Path] = None) -> dict:
+    """Charge les préférences utilisateur (retourne un dict vide si absent ou invalide)."""
+    path = prefs_path or get_user_prefs_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_user_prefs(prefs: dict, prefs_path: Optional[Path] = None) -> Path:
+    """Enregistre les préférences utilisateur de manière atomique."""
+    path = prefs_path or get_user_prefs_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(prefs, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(path)
+    return path
+
+
+def get_changelog_for_version(version: str, custom_notes: str = "") -> str:
+    """Retourne le texte des nouveautés / correctifs pour ``version``."""
+    cleaned_notes = (custom_notes or "").strip()
+    if cleaned_notes:
+        return cleaned_notes
+    clean_ver = (version or "").strip().lstrip("vV")
+    items = RELEASE_CHANGELOG.get(clean_ver)
+    if items:
+        return "\n".join(f"• {item}" for item in items)
+    return f"• DeRushLab a été mis à jour vers la version v{clean_ver}."
