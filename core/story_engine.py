@@ -9,6 +9,7 @@ produit ``story_skeleton.json`` et met à jour ``project_state.json``.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -1250,4 +1251,349 @@ def build_multi_project_story_skeleton(
             }
         },
     )
+    return skeleton
+
+
+_FILLER_ONLY_WORDS: frozenset[str] = frozenset(
+    {
+        "euh",
+        "eu",
+        "hum",
+        "hmm",
+        "hm",
+        "uh",
+        "um",
+        "er",
+        "bah",
+        "ben",
+        "hein",
+        "bof",
+        "voila",
+        "quoi",
+        "bon",
+        "alors",
+        "enfin",
+        "genre",
+        "donc",
+    }
+)
+
+
+def _is_pure_hesitation(text: str) -> bool:
+    """Retourne True si le segment ne contient que des hésitations / tics de langage."""
+    words = _normalize_text(text).split()
+    if not words:
+        return True
+    if len(words) <= 3 and all(w in _FILLER_ONLY_WORDS for w in words):
+        return True
+    return False
+
+
+def _is_false_start_or_repeat(
+    earlier_text: str,
+    later_text: str,
+    *,
+    min_prefix_words: int = 2,
+    similarity_threshold: float = 0.62,
+) -> bool:
+    """Détecte si ``earlier_text`` est un faux départ ou une répétition de ``later_text``."""
+    e_norm = _normalize_text(earlier_text)
+    l_norm = _normalize_text(later_text)
+    if not e_norm or not l_norm:
+        return False
+
+    e_words = e_norm.split()
+    l_words = l_norm.split()
+
+    # 1. Inclusion directe (segment tronqué repris intégralement)
+    if len(e_words) >= 2 and l_norm.startswith(e_norm):
+        return True
+
+    # 2. Préfixe commun fort (ex. "donc aujourd hui on va" -> "donc aujourd hui on va voir comment")
+    common_prefix = 0
+    for ew, lw in zip(e_words, l_words):
+        if ew == lw:
+            common_prefix += 1
+        else:
+            break
+    if common_prefix >= min_prefix_words and (common_prefix / max(1, len(e_words))) >= 0.6:
+        return True
+
+    # 3. Similarité globale de séquence (reprise quasi identique avec reformulation légère)
+    seq_ratio = difflib.SequenceMatcher(None, e_norm, l_norm).ratio()
+    if seq_ratio >= similarity_threshold:
+        return True
+
+    # 4. Recouvrement lexical élevé si la prise suivante est au moins aussi longue
+    e_set = set(e_words) - _FILLER_ONLY_WORDS
+    l_set = set(l_words) - _FILLER_ONLY_WORDS
+    if len(e_set) >= 3 and len(l_set) >= len(e_set):
+        overlap = len(e_set & l_set) / max(1, len(e_set))
+        if overlap >= 0.78:
+            return True
+
+    return False
+
+
+def filter_repeated_and_hesitation_segments(
+    segments: list[dict[str, Any]],
+    *,
+    lookahead: int = 3,
+    max_gap_sec: float = 20.0,
+    similarity_threshold: float = 0.62,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Filtre les hésitations pures, faux départs et répétitions consécutives.
+
+    Lorsqu'une phrase est répétée, conserve la formulation la plus tardive/complète.
+    Retourne ``(kept_segments, removed_report)``.
+    """
+    n = len(segments)
+    kept: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+
+    for i, seg in enumerate(segments):
+        seg_text = str(seg.get("text", "")).strip()
+        seg_id = int(seg.get("segment_id", i + 1))
+
+        if _is_pure_hesitation(seg_text):
+            removed.append(
+                {
+                    "segment_id": seg_id,
+                    "reason": "hesitation",
+                    "replaced_by_segment_id": None,
+                    "text": seg_text,
+                }
+            )
+            continue
+
+        seg_end = float(seg.get("end_sec", 0.0))
+        replaced_by: int | None = None
+
+        for j in range(i + 1, min(n, i + 1 + lookahead)):
+            later = segments[j]
+            later_start = float(later.get("start_sec", 0.0))
+            if later_start - seg_end > max_gap_sec:
+                break
+            later_text = str(later.get("text", "")).strip()
+            if _is_pure_hesitation(later_text):
+                continue
+            if _is_false_start_or_repeat(
+                seg_text,
+                later_text,
+                similarity_threshold=similarity_threshold,
+            ):
+                replaced_by = int(later.get("segment_id", j + 1))
+                break
+
+        if replaced_by is not None:
+            removed.append(
+                {
+                    "segment_id": seg_id,
+                    "reason": "repetition_or_false_start",
+                    "replaced_by_segment_id": replaced_by,
+                    "text": seg_text,
+                }
+            )
+        else:
+            kept.append(seg)
+
+    return kept, removed
+
+
+def _compute_silence_overlap(
+    start_sec: float, end_sec: float, silences: list[dict[str, float]]
+) -> float:
+    """Retourne la fraction [0..1] du segment ``[start_sec, end_sec]`` couverte par des silences."""
+    seg_dur = max(0.001, end_sec - start_sec)
+    overlap_total = 0.0
+    for sil in silences:
+        ov = min(end_sec, float(sil.get("end_sec", 0.0))) - max(
+            start_sec, float(sil.get("start_sec", 0.0))
+        )
+        if ov > 0.0:
+            overlap_total += ov
+    return min(1.0, overlap_total / seg_dur)
+
+
+def build_clean_derush(
+    project_dir: str | Path,
+    config: dict[str, Any],
+    *,
+    derush_profile: str = "speech_clean",
+    min_silence_gap_sec: float = 0.8,
+    lookahead_segments: int = 3,
+    max_repeat_gap_sec: float = 20.0,
+    similarity_threshold: float = 0.62,
+    custom_segment_filter: Callable[[list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
+    progress_callback: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Génère un dérush propre universel (silences + hésitations + répétitions/faux départs).
+
+    Produit un ``story_skeleton.json`` directement exportable en JSON / MD / EDL / XML.
+    Extensible via ``derush_profile`` et ``custom_segment_filter`` (ex. futur profil ``gaming_action``).
+    """
+    project_path = Path(project_dir)
+    index_path = project_path / TRANSCRIPT_INDEX_FILENAME
+    if not index_path.is_file():
+        raise FileNotFoundError(f"Index de transcription introuvable : {index_path}")
+
+    with index_path.open("r", encoding="utf-8") as handle:
+        transcript_data = json.load(handle)
+
+    segments = list(transcript_data.get("segments") or [])
+    if not segments:
+        raise StoryEngineError(f"Aucun segment dans {index_path}.")
+
+    if progress_callback:
+        progress_callback(15, "analyse des silences")
+
+    silences: list[dict[str, float]] = []
+    audio_analysis_path = project_path / AUDIO_ANALYSIS_FILENAME
+    if audio_analysis_path.is_file():
+        with audio_analysis_path.open("r", encoding="utf-8") as handle:
+            silences = json.load(handle).get("silences") or []
+
+    # 1. Filtre les segments quasi intégralement couverts par un silence
+    active_segments: list[dict[str, Any]] = []
+    removed_silence_count = 0
+    for seg in segments:
+        s_start = float(seg.get("start_sec", 0.0))
+        s_end = float(seg.get("end_sec", 0.0))
+        if s_end <= s_start:
+            continue
+        if silences and _compute_silence_overlap(s_start, s_end, silences) >= 0.85:
+            removed_silence_count += 1
+            continue
+        active_segments.append(seg)
+
+    if progress_callback:
+        progress_callback(45, "détection des répétitions")
+
+    # 2. Détecte et supprime hésitations, faux départs et répétitions
+    kept_segments, removed_report = filter_repeated_and_hesitation_segments(
+        active_segments,
+        lookahead=lookahead_segments,
+        max_gap_sec=max_repeat_gap_sec,
+        similarity_threshold=similarity_threshold,
+    )
+
+    # 3. Hook d'extension (ex. futur profil gaming_action avec critères visuels/audio)
+    if custom_segment_filter is not None:
+        kept_segments = list(
+            custom_segment_filter(
+                kept_segments,
+                {
+                    "project_dir": str(project_path),
+                    "profile": derush_profile,
+                    "config": config,
+                },
+            )
+        )
+
+    if progress_callback:
+        progress_callback(75, "assemblage de la timeline")
+
+    # 4. Fusionne les segments gardés consécutifs séparés par moins de min_silence_gap_sec
+    merged_groups: list[list[dict[str, Any]]] = []
+    for seg in kept_segments:
+        if not merged_groups:
+            merged_groups.append([seg])
+            continue
+        prev = merged_groups[-1][-1]
+        gap = float(seg["start_sec"]) - float(prev["end_sec"])
+        same_id_seq = int(seg["segment_id"]) == int(prev["segment_id"]) + 1
+        if same_id_seq and gap <= min_silence_gap_sec:
+            merged_groups[-1].append(seg)
+        else:
+            merged_groups.append([seg])
+
+    state = load_project_state(project_path)
+    media_path = str(state.get("source", {}).get("media_path") or "")
+    plans: list[dict[str, Any]] = []
+    for idx, group in enumerate(merged_groups, start=1):
+        first_seg = group[0]
+        last_seg = group[-1]
+        start_sec = float(first_seg["start_sec"])
+        end_sec = float(last_seg["end_sec"])
+        combined_text = " ".join(str(s.get("text", "")).strip() for s in group).strip()
+        excerpt = combined_text[:160] + ("..." if len(combined_text) > 160 else "")
+        plan_item: dict[str, Any] = {
+            "plan_index": idx,
+            "etape_ordre": 1,
+            "nom_etape": "Dérush Propre",
+            "segment_ids": [int(s["segment_id"]) for s in group],
+            "is_broll": False,
+            "start_sec": start_sec,
+            "end_sec": end_sec,
+            "start_tc": str(first_seg["start_tc"]),
+            "end_tc": str(last_seg["end_tc"]),
+            "duree_sec": round(end_sec - start_sec, 3),
+            "score": 1.0,
+            "visual_score": None,
+            "resume": excerpt,
+            "note_montage": "Prise propre conservée (silences & répétitions retirés)",
+            "matched_keywords": [],
+        }
+        if media_path:
+            plan_item["media_path"] = media_path
+        plans.append(plan_item)
+
+    selected_duration = round(sum(float(p["duree_sec"]) for p in plans), 3)
+    original_duration = max((float(s.get("end_sec", 0.0)) for s in segments), default=0.0)
+    alertes: list[str] = []
+    if not plans:
+        alertes.append("Aucun segment conservé après filtrage des silences et répétitions.")
+
+    skeleton: dict[str, Any] = {
+        "project_id": state.get("project_id", project_path.name),
+        "titre_projet": f"{state.get('project_id', project_path.name)} — Dérush Propre",
+        "arc_id": derush_profile,
+        "mode": derush_profile,
+        "derush_profile": derush_profile,
+        "removed_silences_count": removed_silence_count,
+        "removed_repeats_count": sum(
+            1 for r in removed_report if r["reason"] == "repetition_or_false_start"
+        ),
+        "removed_hesitations_count": sum(
+            1 for r in removed_report if r["reason"] == "hesitation"
+        ),
+        "removed_segments": removed_report,
+        "duree_cible_sec": round(original_duration, 3),
+        "duree_selectionnee_sec": selected_duration,
+        "plan_count": len(plans),
+        "etapes": [
+            {
+                "ordre": 1,
+                "nom_etape": "Dérush Propre",
+                "objectif_narratif": "Conserver uniquement les prises propres sans silences ni répétitions.",
+                "criteres_selection": [],
+                "part_duree_pct": 100.0,
+            }
+        ],
+        "plans": plans,
+        "alertes": alertes,
+    }
+    skeleton["youtube"] = generate_youtube_chapters(skeleton)
+
+    skeleton_path = project_path / STORY_SKELETON_FILENAME
+    atomic_write_json(skeleton_path, skeleton)
+
+    update_project_state(
+        project_path,
+        steps_patch={"story_structured": True},
+        section_updates={
+            "story_engine": {
+                "story_skeleton_path": str(skeleton_path.resolve()),
+                "arc_id": derush_profile,
+                "mode": derush_profile,
+                "plan_count": len(plans),
+                "duree_selectionnee_sec": selected_duration,
+                "removed_repeats_count": skeleton["removed_repeats_count"],
+                "removed_hesitations_count": skeleton["removed_hesitations_count"],
+                "alertes_count": len(alertes),
+            }
+        },
+    )
+    if progress_callback:
+        progress_callback(100, "terminé")
     return skeleton

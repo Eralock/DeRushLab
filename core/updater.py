@@ -185,6 +185,11 @@ def launch_installer(installer_path: Path) -> None:
 
 
 RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.14": [
+        "Nouveau mode par défaut « Dérush Propre (silences + répétitions) » pour les vidéos parlées (face-cam, interview, tuto, YouTube).",
+        "Détection et suppression automatique des hésitations, faux départs et répétitions en conservant la dernière prise complète.",
+        "Export direct en .edl / .xml / .md / .json sans avoir à configurer un fil rouge complexe (le bouton Fil Rouge reste disponible en mode avancé).",
+    ],
     "0.2.13": [
         "Ajout d'une barre de progression et d'un pourcentage en direct pendant la génération du squelette (lot i/N).",
         "Affichage du pourcentage aussi sur le bouton de génération et dans le badge Squelette de la barre latérale.",

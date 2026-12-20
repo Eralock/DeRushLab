@@ -1,6 +1,6 @@
 app:
   name: "DeRushLab"
-  version: "0.2.13"
+  version: "0.2.14"
   work_dir: "./projects"
   output_dir: "./exports"
   ffmpeg_path: ""

@@ -88,6 +88,7 @@ from core.ingest import (
 from core.story_engine import (
     LLM_PROVIDERS,
     STORY_SKELETON_FILENAME,
+    build_clean_derush,
     build_multi_project_story_skeleton,
     build_story_skeleton,
     generate_youtube_chapters,
@@ -707,6 +708,7 @@ class StoryWorker(QThread):
         include_broll: bool = True,
         force_deterministic: bool = False,
         project_dirs: list[str] | None = None,
+        clean_derush: bool = False,
     ) -> None:
         super().__init__()
         self.project_dir = project_dir
@@ -716,9 +718,27 @@ class StoryWorker(QThread):
         self.priority_keywords = list(priority_keywords or [])
         self.include_broll = include_broll
         self.force_deterministic = force_deterministic
+        self.clean_derush = clean_derush
 
     def run(self) -> None:
         try:
+            if self.clean_derush:
+                self.log.emit("[Dérush Propre] Suppression des silences, hésitations et répétitions...")
+                skeleton = build_clean_derush(
+                    self.project_dir,
+                    self.config,
+                    derush_profile="speech_clean",
+                    progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
+                )
+                self.progress.emit(100, "terminé")
+                self.log.emit(
+                    f"[Dérush Propre] Terminé : {skeleton.get('plan_count', 0)} plans conservés "
+                    f"({skeleton.get('removed_repeats_count', 0)} répétitions, "
+                    f"{skeleton.get('removed_hesitations_count', 0)} hésitations, "
+                    f"{skeleton.get('removed_silences_count', 0)} silences retirés)."
+                )
+                self.finished_ok.emit(skeleton)
+                return
             if self.force_deterministic:
                 llm_cfg = self.config.setdefault("llm", {})
                 llm_cfg["api_key"] = ""
@@ -1498,10 +1518,20 @@ class MainWindow(QMainWindow):
         self.progress_story.setVisible(False)
         card_layout.addWidget(self.progress_story)
 
-        self.btn_generate_skeleton = QPushButton("Générer le squelette de pré-montage")
-        self.btn_generate_skeleton.setObjectName("PrimaryButton")
+        action_row = QHBoxLayout()
+        action_row.setSpacing(10)
+        self.btn_clean_derush = QPushButton("Dérush Propre (silences + répétitions)")
+        self.btn_clean_derush.setObjectName("PrimaryButton")
+        self.btn_clean_derush.setToolTip(
+            "Mode universel recommandé (face-cam, interview, tuto) : retire silences, hésitations et faux départs."
+        )
+        self.btn_clean_derush.clicked.connect(self._on_run_clean_derush)
+        action_row.addWidget(self.btn_clean_derush, stretch=1)
+
+        self.btn_generate_skeleton = QPushButton("Générer par Fil Rouge (avancé)")
         self.btn_generate_skeleton.clicked.connect(self._on_generate_skeleton)
-        card_layout.addWidget(self.btn_generate_skeleton)
+        action_row.addWidget(self.btn_generate_skeleton, stretch=1)
+        card_layout.addLayout(action_row)
 
         layout.addWidget(card, stretch=1)
         return page
@@ -2014,7 +2044,10 @@ class MainWindow(QMainWindow):
         self.btn_run_derush.setEnabled(True)
         self._reset_pause_button()
         self.btn_generate_skeleton.setEnabled(True)
-        self.btn_generate_skeleton.setText("Générer le squelette de pré-montage")
+        self.btn_generate_skeleton.setText("Générer par Fil Rouge (avancé)")
+        if hasattr(self, "btn_clean_derush"):
+            self.btn_clean_derush.setEnabled(True)
+            self.btn_clean_derush.setText("Dérush Propre (silences + répétitions)")
         if hasattr(self, "progress_story"):
             self.progress_story.setVisible(False)
         self.lbl_current_action.setText("Erreur.")
@@ -2681,16 +2714,45 @@ class MainWindow(QMainWindow):
         self._active_worker = worker
         worker.start()
 
+    def _on_run_clean_derush(self) -> None:
+        if not self.current_project_dir:
+            QMessageBox.warning(self, "Projet requis", "Ouvrez ou lancez d'abord un projet dans la page 1.")
+            return
+        self.btn_clean_derush.setEnabled(False)
+        self.btn_generate_skeleton.setEnabled(False)
+        self.btn_clean_derush.setText("Dérush Propre en cours... 0%")
+        self.progress_story.setValue(0)
+        self.progress_story.setFormat("Dérush Propre : %p%")
+        self.progress_story.setVisible(True)
+        self._set_badge(self.lbl_status_story, "Dérush", "0%")
+        worker = StoryWorker(
+            str(self.current_project_dir),
+            self.config,
+            {},
+            clean_derush=True,
+        )
+        worker.log.connect(self._append_log)
+        worker.progress.connect(self._on_story_progress)
+        worker.finished_ok.connect(self._on_story_finished)
+        worker.failed.connect(self._on_worker_failed)
+        self._active_worker = worker
+        worker.start()
+
     def _on_story_progress(self, pct: int, detail: str) -> None:
         clamped = max(0, min(100, int(pct)))
         self.progress_story.setValue(clamped)
         self.progress_story.setFormat(f"Squelette : {clamped}% ({detail})")
-        self.btn_generate_skeleton.setText(f"Génération en cours... {clamped}% ({detail})")
+        if not self.btn_clean_derush.isEnabled() and self.btn_clean_derush.text().startswith("Dérush"):
+            self.btn_clean_derush.setText(f"Dérush Propre... {clamped}% ({detail})")
+        else:
+            self.btn_generate_skeleton.setText(f"Génération en cours... {clamped}% ({detail})")
         self._set_badge(self.lbl_status_story, "Squelette", f"{clamped}%")
 
     def _on_story_finished(self, skeleton: dict[str, Any]) -> None:
         self.btn_generate_skeleton.setEnabled(True)
-        self.btn_generate_skeleton.setText("Générer le squelette de pré-montage")
+        self.btn_generate_skeleton.setText("Générer par Fil Rouge (avancé)")
+        self.btn_clean_derush.setEnabled(True)
+        self.btn_clean_derush.setText("Dérush Propre (silences + répétitions)")
         self.progress_story.setValue(100)
         self.progress_story.setVisible(False)
         self._set_badge(self.lbl_status_story, "Squelette", "OK")
