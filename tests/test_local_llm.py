@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +18,8 @@ if str(APP_ROOT) not in sys.path:
 from core.local_llm import (
     LOCAL_MODELS,
     LocalLlamaServer,
+    _pick_llama_release_asset,
+    download_llama_server,
     download_model,
     get_model_path,
     recommend_local_model,
@@ -88,6 +92,35 @@ class TestLocalLLM(unittest.TestCase):
         self.assertEqual(_resolve_batch_delay_sec({"provider": "groq"}), 0.5)
         self.assertEqual(_resolve_batch_delay_sec({"provider": "local"}), 0.0)
         self.assertEqual(_resolve_batch_delay_sec({"provider": "gemini", "batch_delay_sec": 0.0}), 0.0)
+
+    def test_pick_and_download_llama_server_mocked(self) -> None:
+        assets = [
+            {"name": "llama-b1234-bin-win-cpu-x64.zip", "browser_download_url": "https://example.com/cpu.zip"},
+            {"name": "llama-b1234-bin-win-vulkan-x64.zip", "browser_download_url": "https://example.com/vulkan.zip"},
+            {"name": "cudart-llama-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://example.com/cudart.zip"},
+        ]
+        name_gpu, url_gpu = _pick_llama_release_asset(assets, prefer_gpu=True)
+        self.assertEqual(name_gpu, "llama-b1234-bin-win-vulkan-x64.zip")
+        self.assertEqual(url_gpu, "https://example.com/vulkan.zip")
+        name_cpu, _ = _pick_llama_release_asset(assets, prefer_gpu=False)
+        self.assertEqual(name_cpu, "llama-b1234-bin-win-cpu-x64.zip")
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("bin/llama-server.exe", b"EXE")
+            zf.writestr("bin/ggml.dll", b"DLL")
+        release_bytes = json.dumps({"assets": assets}).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with patch(
+                "urllib.request.urlopen",
+                side_effect=[_FakeBinaryResp(release_bytes), _FakeBinaryResp(zip_buf.getvalue())],
+            ):
+                exe_path = download_llama_server(base_dir=base, prefer_gpu=True)
+            self.assertTrue(exe_path.is_file())
+            self.assertEqual(exe_path.name, "llama-server.exe")
+            self.assertTrue((base / "ggml.dll").is_file())
 
 
 if __name__ == "__main__":

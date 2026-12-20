@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -101,6 +103,111 @@ def is_model_downloaded(model_key: str, base_dir: Path = LOCAL_LLM_DIR) -> bool:
         return False
     dest = get_model_path(model_key, base_dir)
     return dest.is_file() and dest.stat().st_size > 100_000_000
+
+
+def _pick_llama_release_asset(assets: list[dict], *, prefer_gpu: bool = True) -> tuple[str, str]:
+    """Choisit le meilleur zip Windows x64 de ``ggml-org/llama.cpp`` (Vulkan GPU ou CPU)."""
+    win_zips = [
+        a
+        for a in assets
+        if str(a.get("name", "")).lower().endswith(".zip")
+        and "win" in str(a.get("name", "")).lower()
+        and "x64" in str(a.get("name", "")).lower()
+        and a.get("browser_download_url")
+    ]
+    if not win_zips:
+        raise RuntimeError("Aucun binaire Windows x64 trouvé dans la dernière release llama.cpp.")
+
+    def _find_by(tokens: tuple[str, ...]) -> Optional[dict]:
+        for asset in win_zips:
+            low = str(asset.get("name", "")).lower()
+            if all(tok in low for tok in tokens) and "cudart" not in low:
+                return asset
+        return None
+
+    chosen = None
+    if prefer_gpu:
+        chosen = _find_by(("vulkan",)) or _find_by(("cuda", "12"))
+    if chosen is None:
+        chosen = _find_by(("cpu",)) or _find_by(("avx2",)) or win_zips[0]
+
+    return str(chosen["name"]), str(chosen["browser_download_url"])
+
+
+def download_llama_server(
+    base_dir: Path = LOCAL_LLM_DIR,
+    *,
+    prefer_gpu: bool = True,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+) -> Path:
+    """Télécharge et extrait ``llama-server.exe`` (+ DLLs) depuis ``ggml-org/llama.cpp``."""
+    exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+    existing = base_dir / exe_name
+    if existing.is_file():
+        return existing
+
+    api_url = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
+    req = urllib.request.Request(
+        api_url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "DeRushLab/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        releases = json.loads(resp.read().decode("utf-8"))
+    if isinstance(releases, dict):
+        releases = [releases]
+
+    dl_url = ""
+    last_err: Exception | None = None
+    for rel in releases:
+        try:
+            _name, dl_url = _pick_llama_release_asset(
+                list(rel.get("assets") or []), prefer_gpu=prefer_gpu
+            )
+            if dl_url:
+                break
+        except RuntimeError as exc:
+            last_err = exc
+            continue
+    if not dl_url:
+        raise last_err or RuntimeError("Aucun binaire Windows x64 trouvé dans les dernières releases llama.cpp.")
+    base_dir.mkdir(parents=True, exist_ok=True)
+    tmp_zip = base_dir / "llama_server_download.zip.part"
+    try:
+        dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "DeRushLab/1.0"})
+        with urllib.request.urlopen(dl_req, timeout=60) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            with tmp_zip.open("wb") as handle:
+                while True:
+                    chunk = resp.read(512 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    done += len(chunk)
+                    if progress_callback:
+                        progress_callback(done, total)
+
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                fname = Path(member.filename).name
+                if not fname:
+                    continue
+                if fname.lower() == exe_name or fname.lower().endswith(".dll"):
+                    out_file = base_dir / fname
+                    with zf.open(member, "r") as src, out_file.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+
+    if not existing.is_file():
+        raise RuntimeError(f"Extraction terminée mais {exe_name} est introuvable dans l'archive.")
+    return existing
 
 
 def download_model(

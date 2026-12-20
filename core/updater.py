@@ -185,6 +185,11 @@ def launch_installer(installer_path: Path) -> None:
 
 
 RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.16": [
+        "Installation automatique en 1 clic de llama-server.exe (+ DLLs) depuis les releases officielles ggml-org/llama.cpp (Vulkan GPU ou CPU).",
+        "Correction de la détection des releases llama.cpp (releases?per_page=10).",
+        "5 thèmes visuels sélectionnables en direct depuis Crédits : Studio NLE, Émeraude, Ambre Studio, Néon Violet et Clair Moderne.",
+    ],
     "0.2.15": [
         "Ajout du mode IA Locale autonome (sans clé API, sans Ollama) via llama-server.exe avec recommandation automatique selon le PC.",
         "Téléchargement intégré des modèles GGUF (Llama 3.2 3B, Qwen 2.5 7B, Llama 3.1 8B, Qwen 2.5 14B) avec progression en direct.",

@@ -101,6 +101,7 @@ from core.local_llm import (
     LOCAL_LLM_DIR,
     LOCAL_MODELS,
     LocalLlamaServer,
+    download_llama_server,
     download_model as download_local_model,
     get_model_path as get_local_model_path,
     is_model_downloaded as is_local_model_downloaded,
@@ -174,18 +175,149 @@ FONT_SIZE_PRESETS: tuple[tuple[str, str, int], ...] = (
 )
 
 
-def build_studio_qss(base_px: int = 13) -> str:
-    """Retourne la feuille de style Studio NLE adaptée à la taille de police choisie."""
+UI_THEMES: tuple[tuple[str, str], ...] = (
+    ("studio_nle", "Studio NLE"),
+    ("emerald", "Émeraude"),
+    ("amber", "Ambre Studio"),
+    ("violet", "Néon Violet"),
+    ("light", "Clair Moderne"),
+)
+
+_THEME_PALETTE_MAPS: dict[str, tuple[tuple[str, str], ...]] = {
+    "emerald": (
+        ("#141519", "#0E1116"),
+        ("#1B1D24", "#141A23"),
+        ("#121318", "#0B0E13"),
+        ("#171920", "#10161F"),
+        ("#1E2028", "#161E29"),
+        ("#2D313E", "#223042"),
+        ("#2A2D38", "#223042"),
+        ("#252833", "#1C2634"),
+        ("#252A38", "#15322A"),
+        ("#2E3240", "#243447"),
+        ("#272A34", "#1C2634"),
+        ("#363A48", "#2B3A4E"),
+        ("#3F4454", "#32445B"),
+        ("#323644", "#2B3A4E"),
+        ("#1C1E26", "#131922"),
+        ("#262934", "#1D2836"),
+        ("#2563EB", "#10B981"),
+        ("#1D4ED8", "#059669"),
+        ("#3B82F6", "#34D399"),
+        ("#1E3A5F", "#0D3B2E"),
+        ("#60A5FA", "#6EE7B7"),
+        ("#93C5FD", "#A7F3D0"),
+    ),
+    "amber": (
+        ("#141519", "#151210"),
+        ("#1B1D24", "#1E1915"),
+        ("#121318", "#100D0B"),
+        ("#171920", "#191512"),
+        ("#1E2028", "#241E19"),
+        ("#2D313E", "#3A3027"),
+        ("#2A2D38", "#3A3027"),
+        ("#252833", "#2C241E"),
+        ("#252A38", "#3A2B18"),
+        ("#2E3240", "#3F332A"),
+        ("#272A34", "#2C241E"),
+        ("#363A48", "#46392E"),
+        ("#3F4454", "#554538"),
+        ("#323644", "#46392E"),
+        ("#1C1E26", "#1B1714"),
+        ("#262934", "#2E2620"),
+        ("#2563EB", "#F59E0B"),
+        ("#1D4ED8", "#D97706"),
+        ("#3B82F6", "#FBBF24"),
+        ("#1E3A5F", "#3D2A12"),
+        ("#60A5FA", "#FCD34D"),
+        ("#93C5FD", "#FDE68A"),
+    ),
+    "violet": (
+        ("#141519", "#110F18"),
+        ("#1B1D24", "#191525"),
+        ("#121318", "#0C0A12"),
+        ("#171920", "#141120"),
+        ("#1E2028", "#201B2E"),
+        ("#2D313E", "#322A48"),
+        ("#2A2D38", "#322A48"),
+        ("#252833", "#262038"),
+        ("#252A38", "#2E214F"),
+        ("#2E3240", "#362E4E"),
+        ("#272A34", "#262038"),
+        ("#363A48", "#3E345A"),
+        ("#3F4454", "#4C406E"),
+        ("#323644", "#3E345A"),
+        ("#1C1E26", "#171422"),
+        ("#262934", "#2A243B"),
+        ("#2563EB", "#8B5CF6"),
+        ("#1D4ED8", "#7C3AED"),
+        ("#3B82F6", "#A78BFA"),
+        ("#1E3A5F", "#2B1D4A"),
+        ("#60A5FA", "#C4B5FD"),
+        ("#93C5FD", "#DDD6FE"),
+    ),
+    "light": (
+        ("#141519", "#F3F4F6"),
+        ("#1B1D24", "#FFFFFF"),
+        ("#121318", "#FFFFFF"),
+        ("#171920", "#F9FAFB"),
+        ("#1E2028", "#FFFFFF"),
+        ("#2D313E", "#D1D5DB"),
+        ("#2A2D38", "#E5E7EB"),
+        ("#252833", "#EFF6FF"),
+        ("#252A38", "#DBEAFE"),
+        ("#2E3240", "#CBD5E1"),
+        ("#272A34", "#F3F4F6"),
+        ("#363A48", "#CBD5E1"),
+        ("#3F4454", "#94A3B8"),
+        ("#323644", "#E5E7EB"),
+        ("#1C1E26", "#F9FAFB"),
+        ("#262934", "#E5E7EB"),
+        ("#E5E7EB", "#111827"),
+        ("#F9FAFB", "#111827"),
+        ("#F3F4F6", "#1F2937"),
+        ("#D1D5DB", "#374151"),
+        ("#9CA3AF", "#4B5563"),
+        ("#1E3A5F", "#BFDBFE"),
+        ("#93C5FD", "#1D4ED8"),
+    ),
+}
+
+
+def build_studio_qss(base_px: int = 13, theme: str = "studio_nle") -> str:
+    """Retourne la feuille de style adaptée à la taille de police et au thème choisis."""
     sub_px = max(10, base_px - 2)
     title_px = base_px + 2
     brand_px = base_px + 5
-    return (
+    qss = (
         STUDIO_NLE_QSS
         .replace("font-size: 13px;", f"font-size: {base_px}px;")
         .replace("font-size: 18px;", f"font-size: {brand_px}px;")
         .replace("font-size: 11px;", f"font-size: {sub_px}px;")
         .replace("font-size: 15px;", f"font-size: {title_px}px;")
     )
+    palette = _THEME_PALETTE_MAPS.get(theme)
+    if palette:
+        for i, (old_hex, _new_hex) in enumerate(palette):
+            qss = qss.replace(old_hex, f"__TH_{i}__").replace(old_hex.lower(), f"__TH_{i}__")
+        for i, (_old_hex, new_hex) in enumerate(palette):
+            qss = qss.replace(f"__TH_{i}__", new_hex)
+    if theme == "light":
+        qss += """
+#NavButton:checked {
+    color: #1D4ED8;
+}
+QProgressBar {
+    color: #111827;
+}
+QComboBox QAbstractItemView {
+    background-color: #FFFFFF;
+    color: #111827;
+    selection-background-color: #DBEAFE;
+    selection-color: #1D4ED8;
+}
+"""
+    return qss
 
 STUDIO_NLE_QSS = """
 QMainWindow, QWidget {
@@ -703,23 +835,35 @@ class ModelsFetchWorker(QThread):
 
 
 class LocalModelDownloadWorker(QThread):
-    """Worker asynchrone : télécharge un modèle GGUF pour llama-server."""
+    """Worker asynchrone : installe ``llama-server.exe`` (si absent) et/ou télécharge un modèle GGUF."""
 
-    progress = Signal(int, int)
+    progress = Signal(str, int, int)
     finished_ok = Signal(str, str)
     failed = Signal(str)
 
-    def __init__(self, model_key: str) -> None:
+    def __init__(self, model_key: str, *, need_server: bool = False, need_model: bool = True, prefer_gpu: bool = True) -> None:
         super().__init__()
         self.model_key = model_key
+        self.need_server = need_server
+        self.need_model = need_model
+        self.prefer_gpu = prefer_gpu
 
     def run(self) -> None:
         try:
-            dest = download_local_model(
-                self.model_key,
-                progress_callback=lambda done, total: self.progress.emit(done, total),
-            )
-            self.finished_ok.emit(self.model_key, str(dest))
+            dest_str = ""
+            if self.need_server:
+                bin_path = download_llama_server(
+                    prefer_gpu=self.prefer_gpu,
+                    progress_callback=lambda done, total: self.progress.emit("llama-server", done, total),
+                )
+                dest_str = str(bin_path)
+            if self.need_model:
+                dest = download_local_model(
+                    self.model_key,
+                    progress_callback=lambda done, total: self.progress.emit(self.model_key, done, total),
+                )
+                dest_str = str(dest)
+            self.finished_ok.emit(self.model_key, dest_str)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -1040,6 +1184,9 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(STUDIO_NLE_QSS)
 
         self._build_ui(version)
+        valid_themes = {k for k, _ in UI_THEMES}
+        saved_theme = str(self._user_prefs.get("ui_theme") or "studio_nle")
+        self._ui_theme = saved_theme if saved_theme in valid_themes else "studio_nle"
         saved_font_key = str(self._user_prefs.get("font_size") or "normal")
         self._apply_font_size(saved_font_key, persist=False)
         self._refresh_projects_combo()
@@ -2297,7 +2444,7 @@ class MainWindow(QMainWindow):
     def _on_show_credits(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle("Crédits — DeRushLab")
-        dlg.setFixedSize(410, 340)
+        dlg.setFixedSize(420, 390)
         layout = QVBoxLayout(dlg)
         layout.setAlignment(Qt.AlignCenter)
         layout.setSpacing(10)
@@ -2316,13 +2463,28 @@ class MainWindow(QMainWindow):
         version = str(self.config.get("app", {}).get("version", "0.2.0"))
         lbl_title = QLabel(f"DeRushLab • v{version}")
         lbl_title.setAlignment(Qt.AlignCenter)
-        lbl_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #F9FAFB;")
+        lbl_title.setStyleSheet("font-size: 16px; font-weight: 700;")
         layout.addWidget(lbl_title)
 
         lbl_author = QLabel("Créé par Eralock")
         lbl_author.setAlignment(Qt.AlignCenter)
         lbl_author.setStyleSheet("font-size: 14px; font-weight: 600; color: #10B981;")
         layout.addWidget(lbl_author)
+
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(8)
+        theme_row.addWidget(QLabel("Thème :"))
+        combo_theme = QComboBox()
+        combo_theme.setFixedWidth(200)
+        for t_key, t_label in UI_THEMES:
+            combo_theme.addItem(t_label, t_key)
+        cur_idx = combo_theme.findData(getattr(self, "_ui_theme", "studio_nle"))
+        combo_theme.setCurrentIndex(cur_idx if cur_idx >= 0 else 0)
+        combo_theme.currentIndexChanged.connect(
+            lambda: self._on_select_theme(str(combo_theme.currentData() or "studio_nle"))
+        )
+        theme_row.addWidget(combo_theme)
+        layout.addLayout(theme_row)
 
         lbl_update_status = QLabel(f"Dépôt GitHub : {GITHUB_REPO}")
         lbl_update_status.setAlignment(Qt.AlignCenter)
@@ -2671,12 +2833,15 @@ class MainWindow(QMainWindow):
             has_bin = resolve_llama_server_bin(APP_DIR) is not None
             size_gb = LOCAL_MODELS[m_key]["size_gb"]
             if has_model and has_bin:
+                self.btn_llm_get_key.setText("IA locale prête")
                 self.lbl_llm_status.setText(f"● IA locale prête ({m_key})")
                 self.lbl_llm_status.setStyleSheet("color: #34D399; font-size: 12px; font-weight: 500;")
             elif has_model and not has_bin:
-                self.lbl_llm_status.setText(f"● Modèle {m_key} prêt — llama-server.exe manquant dans {LOCAL_LLM_DIR}")
+                self.btn_llm_get_key.setText("Installer llama-server")
+                self.lbl_llm_status.setText(f"● Modèle {m_key} prêt — cliquez sur « Installer llama-server » (~30 Mo)")
                 self.lbl_llm_status.setStyleSheet("color: #FBBF24; font-size: 12px; font-weight: 500;")
             else:
+                self.btn_llm_get_key.setText("Télécharger modèle" if has_bin else "Installer IA locale")
                 self.lbl_llm_status.setText(f"● Modèle {m_key} à télécharger (~{size_gb} Go)")
                 self.lbl_llm_status.setStyleSheet("color: #FBBF24; font-size: 12px; font-weight: 500;")
             return
@@ -2738,23 +2903,44 @@ class MainWindow(QMainWindow):
         if self._local_dl_worker is not None and self._local_dl_worker.isRunning():
             return
         model_key = self._current_local_model_key()
-        if is_local_model_downloaded(model_key):
+        need_server = resolve_llama_server_bin(APP_DIR) is None
+        need_model = not is_local_model_downloaded(model_key)
+        if not need_server and not need_model:
             self._update_llm_status_label()
-            QMessageBox.information(self, "IA Locale", f"Le modèle '{model_key}' est déjà téléchargé.")
+            QMessageBox.information(self, "IA Locale", f"Le moteur llama-server et le modèle '{model_key}' sont déjà prêts.")
             return
+
+        hw = getattr(self, "_hw_info", None) or {}
+        prefer_gpu = bool(hw.get("gpus"))
         self.btn_llm_get_key.setEnabled(False)
         self.lbl_llm_status.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: 500;")
-        self.lbl_llm_status.setText(f"Téléchargement de {model_key}...")
-        worker = LocalModelDownloadWorker(model_key)
+        self.lbl_llm_status.setText(
+            "Installation de llama-server..." if need_server else f"Téléchargement de {model_key}..."
+        )
+        worker = LocalModelDownloadWorker(
+            model_key,
+            need_server=need_server,
+            need_model=need_model,
+            prefer_gpu=prefer_gpu,
+        )
 
-        def _on_prog(done: int, total: int) -> None:
-            done_gb = done / (1024 ** 3)
-            if total > 0:
-                pct = min(100, int((done * 100) / total))
-                tot_gb = total / (1024 ** 3)
-                self.lbl_llm_status.setText(f"Téléchargement {model_key} : {pct}% ({done_gb:.2f} / {tot_gb:.2f} Go)")
+        def _on_prog(label: str, done: int, total: int) -> None:
+            if label == "llama-server":
+                done_mb = done / (1024 ** 2)
+                if total > 0:
+                    pct = min(100, int((done * 100) / total))
+                    tot_mb = total / (1024 ** 2)
+                    self.lbl_llm_status.setText(f"Installation llama-server : {pct}% ({done_mb:.1f} / {tot_mb:.1f} Mo)")
+                else:
+                    self.lbl_llm_status.setText(f"Installation llama-server : {done_mb:.1f} Mo")
             else:
-                self.lbl_llm_status.setText(f"Téléchargement {model_key} : {done_gb:.2f} Go")
+                done_gb = done / (1024 ** 3)
+                if total > 0:
+                    pct = min(100, int((done * 100) / total))
+                    tot_gb = total / (1024 ** 3)
+                    self.lbl_llm_status.setText(f"Téléchargement {label} : {pct}% ({done_gb:.2f} / {tot_gb:.2f} Go)")
+                else:
+                    self.lbl_llm_status.setText(f"Téléchargement {label} : {done_gb:.2f} Go")
 
         def _on_done(_key: str, _path: str) -> None:
             self.btn_llm_get_key.setEnabled(True)
@@ -2763,7 +2949,7 @@ class MainWindow(QMainWindow):
         def _on_fail(err: str) -> None:
             self.btn_llm_get_key.setEnabled(True)
             self.lbl_llm_status.setStyleSheet("color: #F87171; font-size: 12px; font-weight: 500;")
-            self.lbl_llm_status.setText(f"Échec téléchargement : {err}")
+            self.lbl_llm_status.setText(f"Échec installation : {err}")
 
         worker.progress.connect(_on_prog)
         worker.finished_ok.connect(_on_done)
@@ -3103,6 +3289,14 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
 
+    def _on_select_theme(self, theme_key: str) -> None:
+        valid_themes = {k for k, _ in UI_THEMES}
+        self._ui_theme = theme_key if theme_key in valid_themes else "studio_nle"
+        self._user_prefs["ui_theme"] = self._ui_theme
+        save_user_prefs(self._user_prefs)
+        current_key = str(self.combo_font_size.currentData() or "normal")
+        self._apply_font_size(current_key, persist=False)
+
     def _on_font_size_changed(self) -> None:
         key = str(self.combo_font_size.currentData() or "normal")
         self._apply_font_size(key, persist=True)
@@ -3111,7 +3305,8 @@ class MainWindow(QMainWindow):
         preset = next((p for p in FONT_SIZE_PRESETS if p[0] == size_key), FONT_SIZE_PRESETS[1])
         key, _label, base_px = preset
         small_px = max(10, base_px - 1)
-        self.setStyleSheet(build_studio_qss(base_px))
+        theme = getattr(self, "_ui_theme", "studio_nle")
+        self.setStyleSheet(build_studio_qss(base_px, theme=theme))
         if hasattr(self, "txt_logs"):
             self.txt_logs.setStyleSheet(f"font-family: Consolas, monospace; font-size: {small_px}px;")
         if hasattr(self, "lbl_active_project"):
