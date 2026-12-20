@@ -96,6 +96,17 @@ from core.story_engine import (
     load_story_arc_preset,
     normalize_story_arc,
 )
+from core.local_llm import (
+    DEFAULT_PORT as LOCAL_LLM_PORT,
+    LOCAL_LLM_DIR,
+    LOCAL_MODELS,
+    LocalLlamaServer,
+    download_model as download_local_model,
+    get_model_path as get_local_model_path,
+    is_model_downloaded as is_local_model_downloaded,
+    recommend_local_model,
+    resolve_llama_server_bin,
+)
 from core.transcriber import TRANSCRIPT_INDEX_FILENAME, format_timecode, transcribe_project
 from core.updater import (
     GITHUB_REPO,
@@ -691,6 +702,28 @@ class ModelsFetchWorker(QThread):
         self.finished_ok.emit(self.provider, models)
 
 
+class LocalModelDownloadWorker(QThread):
+    """Worker asynchrone : télécharge un modèle GGUF pour llama-server."""
+
+    progress = Signal(int, int)
+    finished_ok = Signal(str, str)
+    failed = Signal(str)
+
+    def __init__(self, model_key: str) -> None:
+        super().__init__()
+        self.model_key = model_key
+
+    def run(self) -> None:
+        try:
+            dest = download_local_model(
+                self.model_key,
+                progress_callback=lambda done, total: self.progress.emit(done, total),
+            )
+            self.finished_ok.emit(self.model_key, str(dest))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class StoryWorker(QThread):
     """Worker asynchrone : structuration narrative via ``story_engine.py``."""
 
@@ -743,29 +776,55 @@ class StoryWorker(QThread):
                 llm_cfg = self.config.setdefault("llm", {})
                 llm_cfg["api_key"] = ""
                 llm_cfg["api_key_env"] = "__DISABLED_FOR_OFFLINE_MODE__"
-            if len(self.project_dirs) > 1:
-                self.log.emit(
-                    f"[StoryEngine] Génération du squelette multi-rushs ({len(self.project_dirs)} vidéos)..."
-                )
-                skeleton = build_multi_project_story_skeleton(
-                    self.project_dirs,
-                    self.config,
-                    output_project_dir=self.project_dir,
-                    story_arc=self.story_arc,
-                    priority_keywords=self.priority_keywords,
-                    include_broll=self.include_broll,
-                    progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
-                )
-            else:
-                self.log.emit("[StoryEngine] Génération du squelette de pré-montage...")
-                skeleton = build_story_skeleton(
-                    self.project_dir,
-                    self.config,
-                    story_arc=self.story_arc,
-                    priority_keywords=self.priority_keywords,
-                    include_broll=self.include_broll,
-                    progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
-                )
+
+            local_server: LocalLlamaServer | None = None
+            llm_cfg = self.config.setdefault("llm", {})
+            if not self.force_deterministic and str(llm_cfg.get("provider") or "").lower() == "local":
+                model_key = str(llm_cfg.get("model") or "qwen-2.5-7b").strip()
+                if model_key not in LOCAL_MODELS:
+                    model_key = "qwen-2.5-7b"
+                server_bin = resolve_llama_server_bin(APP_DIR)
+                if server_bin is None:
+                    raise RuntimeError(
+                        f"llama-server.exe introuvable. Placez-le dans : {LOCAL_LLM_DIR}"
+                    )
+                model_path = get_local_model_path(model_key)
+                if not model_path.is_file():
+                    raise RuntimeError(
+                        f"Modèle local '{model_key}' non téléchargé. Cliquez sur « Télécharger modèle »."
+                    )
+                self.log.emit(f"[IA Locale] Démarrage de llama-server ({model_key})...")
+                local_server = LocalLlamaServer(server_bin, port=LOCAL_LLM_PORT)
+                llm_cfg["base_url"] = local_server.start(model_path)
+                llm_cfg["api_key"] = "local"
+
+            try:
+                if len(self.project_dirs) > 1:
+                    self.log.emit(
+                        f"[StoryEngine] Génération du squelette multi-rushs ({len(self.project_dirs)} vidéos)..."
+                    )
+                    skeleton = build_multi_project_story_skeleton(
+                        self.project_dirs,
+                        self.config,
+                        output_project_dir=self.project_dir,
+                        story_arc=self.story_arc,
+                        priority_keywords=self.priority_keywords,
+                        include_broll=self.include_broll,
+                        progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
+                    )
+                else:
+                    self.log.emit("[StoryEngine] Génération du squelette de pré-montage...")
+                    skeleton = build_story_skeleton(
+                        self.project_dir,
+                        self.config,
+                        story_arc=self.story_arc,
+                        priority_keywords=self.priority_keywords,
+                        include_broll=self.include_broll,
+                        progress_callback=lambda pct, msg: self.progress.emit(pct, msg),
+                    )
+            finally:
+                if local_server is not None:
+                    local_server.stop()
             self.progress.emit(100, "terminé")
             self.log.emit(
                 f"[StoryEngine] Squelette prêt ({skeleton.get('plan_count', 0)} plans, "
@@ -950,6 +1009,7 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._on_elapsed_tick)
         self._models_worker: ModelsFetchWorker | None = None
+        self._local_dl_worker: LocalModelDownloadWorker | None = None
         self._models_debounce_timer = QTimer(self)
         self._models_debounce_timer.setSingleShot(True)
         self._models_debounce_timer.setInterval(650)
@@ -1447,7 +1507,7 @@ class MainWindow(QMainWindow):
         llm_row_1.setSpacing(8)
         llm_row_1.addWidget(QLabel("IA narrative :"))
         self.combo_llm_provider = QComboBox()
-        for key in ("gemini", "groq", "openai"):
+        for key in ("gemini", "groq", "openai", "local"):
             preset = LLM_PROVIDERS[key]
             self.combo_llm_provider.addItem(str(preset["label"]), key)
         llm_row_1.addWidget(self.combo_llm_provider)
@@ -2563,22 +2623,68 @@ class MainWindow(QMainWindow):
 
     def _populate_default_llm_models(self, provider: str) -> None:
         preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
-        models = list(preset.get("default_models") or [preset["default_model"]])
         self.combo_llm_model.blockSignals(True)
         self.combo_llm_model.clear()
-        self.combo_llm_model.addItems(models)
-        self.combo_llm_model.setCurrentText(str(preset["default_model"]))
+        if provider == "local":
+            rec = recommend_local_model(getattr(self, "_hw_info", None))
+            for m_key, m_info in LOCAL_MODELS.items():
+                self.combo_llm_model.addItem(m_info["label"], m_key)
+            rec_idx = self.combo_llm_model.findData(rec)
+            self.combo_llm_model.setCurrentIndex(rec_idx if rec_idx >= 0 else 0)
+            self.combo_llm_model.setEditable(False)
+        else:
+            self.combo_llm_model.setEditable(True)
+            models = list(preset.get("default_models") or [preset["default_model"]])
+            self.combo_llm_model.addItems(models)
+            self.combo_llm_model.setCurrentText(str(preset["default_model"]))
         self.combo_llm_model.blockSignals(False)
+
+    def _current_local_model_key(self) -> str:
+        data = self.combo_llm_model.currentData()
+        if data and str(data) in LOCAL_MODELS:
+            return str(data)
+        txt = self.combo_llm_model.currentText().strip()
+        if txt in LOCAL_MODELS:
+            return txt
+        return recommend_local_model(getattr(self, "_hw_info", None))
 
     def _update_llm_status_label(self) -> None:
         provider = str(self.combo_llm_provider.currentData() or "gemini")
-        preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
-        api_key = self.edit_llm_api_key.text().strip()
-        env_key = os.environ.get(str(preset.get("api_key_env") or ""), "").strip()
+        is_local = provider == "local"
+        self.edit_llm_api_key.setEnabled(not is_local)
+        self.btn_llm_refresh_models.setVisible(not is_local)
+        if is_local:
+            self.edit_llm_api_key.setPlaceholderText("Aucune clé API requise (100% local)")
+            self.btn_llm_get_key.setText("Télécharger modèle")
+        else:
+            self.edit_llm_api_key.setPlaceholderText("Clé API (sauvegardée localement sur ce PC)")
+            self.btn_llm_get_key.setText("Clé gratuite")
+
         if hasattr(self, "chk_force_deterministic") and self.chk_force_deterministic.isChecked():
             self.lbl_llm_status.setText("● Mode hors-ligne activé — sélection basique")
             self.lbl_llm_status.setStyleSheet("color: #9CA3AF; font-size: 12px; font-weight: 500;")
-        elif api_key or env_key:
+            return
+
+        if is_local:
+            m_key = self._current_local_model_key()
+            has_model = is_local_model_downloaded(m_key)
+            has_bin = resolve_llama_server_bin(APP_DIR) is not None
+            size_gb = LOCAL_MODELS[m_key]["size_gb"]
+            if has_model and has_bin:
+                self.lbl_llm_status.setText(f"● IA locale prête ({m_key})")
+                self.lbl_llm_status.setStyleSheet("color: #34D399; font-size: 12px; font-weight: 500;")
+            elif has_model and not has_bin:
+                self.lbl_llm_status.setText(f"● Modèle {m_key} prêt — llama-server.exe manquant dans {LOCAL_LLM_DIR}")
+                self.lbl_llm_status.setStyleSheet("color: #FBBF24; font-size: 12px; font-weight: 500;")
+            else:
+                self.lbl_llm_status.setText(f"● Modèle {m_key} à télécharger (~{size_gb} Go)")
+                self.lbl_llm_status.setStyleSheet("color: #FBBF24; font-size: 12px; font-weight: 500;")
+            return
+
+        preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
+        api_key = self.edit_llm_api_key.text().strip()
+        env_key = os.environ.get(str(preset.get("api_key_env") or ""), "").strip()
+        if api_key or env_key:
             model = self.combo_llm_model.currentText().strip() or str(preset["default_model"])
             src = "clé configurée" if api_key else f"env {preset['api_key_env']}"
             self.lbl_llm_status.setText(f"● IA active ({provider} / {model} — {src})")
@@ -2621,9 +2727,49 @@ class MainWindow(QMainWindow):
 
     def _on_open_llm_key_url(self) -> None:
         provider = str(self.combo_llm_provider.currentData() or "gemini")
+        if provider == "local":
+            self._on_download_local_model()
+            return
         preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
         url = str(preset.get("key_url") or "https://aistudio.google.com/apikey")
         QDesktopServices.openUrl(QUrl(url))
+
+    def _on_download_local_model(self) -> None:
+        if self._local_dl_worker is not None and self._local_dl_worker.isRunning():
+            return
+        model_key = self._current_local_model_key()
+        if is_local_model_downloaded(model_key):
+            self._update_llm_status_label()
+            QMessageBox.information(self, "IA Locale", f"Le modèle '{model_key}' est déjà téléchargé.")
+            return
+        self.btn_llm_get_key.setEnabled(False)
+        self.lbl_llm_status.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: 500;")
+        self.lbl_llm_status.setText(f"Téléchargement de {model_key}...")
+        worker = LocalModelDownloadWorker(model_key)
+
+        def _on_prog(done: int, total: int) -> None:
+            done_gb = done / (1024 ** 3)
+            if total > 0:
+                pct = min(100, int((done * 100) / total))
+                tot_gb = total / (1024 ** 3)
+                self.lbl_llm_status.setText(f"Téléchargement {model_key} : {pct}% ({done_gb:.2f} / {tot_gb:.2f} Go)")
+            else:
+                self.lbl_llm_status.setText(f"Téléchargement {model_key} : {done_gb:.2f} Go")
+
+        def _on_done(_key: str, _path: str) -> None:
+            self.btn_llm_get_key.setEnabled(True)
+            self._update_llm_status_label()
+
+        def _on_fail(err: str) -> None:
+            self.btn_llm_get_key.setEnabled(True)
+            self.lbl_llm_status.setStyleSheet("color: #F87171; font-size: 12px; font-weight: 500;")
+            self.lbl_llm_status.setText(f"Échec téléchargement : {err}")
+
+        worker.progress.connect(_on_prog)
+        worker.finished_ok.connect(_on_done)
+        worker.failed.connect(_on_fail)
+        self._local_dl_worker = worker
+        worker.start()
 
     def _fetch_llm_models(self) -> None:
         provider = str(self.combo_llm_provider.currentData() or "gemini")
@@ -2675,8 +2821,12 @@ class MainWindow(QMainWindow):
         if not force_offline:
             provider = str(self.combo_llm_provider.currentData() or "gemini")
             preset = LLM_PROVIDERS.get(provider, LLM_PROVIDERS["gemini"])
-            model_name = self.combo_llm_model.currentText().strip() or str(preset["default_model"])
-            api_key = self.edit_llm_api_key.text().strip()
+            if provider == "local":
+                model_name = self._current_local_model_key()
+                api_key = "local"
+            else:
+                model_name = self.combo_llm_model.currentText().strip() or str(preset["default_model"])
+                api_key = self.edit_llm_api_key.text().strip()
             story_cfg.setdefault("llm", {}).update(
                 {
                     "provider": provider,

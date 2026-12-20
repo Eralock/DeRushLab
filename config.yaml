@@ -1,6 +1,6 @@
 app:
   name: "DeRushLab"
-  version: "0.2.14"
+  version: "0.2.15"
   work_dir: "./projects"
   output_dir: "./exports"
   ffmpeg_path: ""
@@ -38,8 +38,8 @@ story_engine:
   target_duration_sec: 180
   min_clip_duration_sec: 2.0
   max_clip_duration_sec: 20.0
-  max_segments_per_batch: 120
-  batch_overlap_segments: 10
+  max_segments_per_batch: 240
+  batch_overlap_segments: 12
 
 llm:
   provider: "openai"

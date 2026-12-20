@@ -341,7 +341,32 @@ LLM_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_key_env": "OPENAI_API_KEY",
         "key_url": "https://platform.openai.com/api-keys",
     },
+    "local": {
+        "label": "IA Locale (Sans clé — llama-server)",
+        "base_url": "http://127.0.0.1:8088/v1",
+        "default_model": "qwen-2.5-7b",
+        "default_models": [
+            "llama-3.2-3b",
+            "qwen-2.5-7b",
+            "llama-3.1-8b",
+            "qwen-2.5-14b",
+        ],
+        "api_key_env": "",
+        "key_url": "",
+    },
 }
+
+
+def _resolve_batch_delay_sec(llm_cfg: dict[str, Any]) -> float:
+    """Retourne le délai (en secondes) entre deux lots API pour éviter les HTTP 429."""
+    if llm_cfg.get("batch_delay_sec") is not None:
+        return max(0.0, float(llm_cfg["batch_delay_sec"]))
+    provider_key = str(llm_cfg.get("provider") or "gemini").strip().lower()
+    if provider_key == "gemini":
+        return 2.5
+    if provider_key == "groq":
+        return 0.5
+    return 0.0
 
 _EXCLUDED_MODEL_TOKENS: tuple[str, ...] = (
     "embedding",
@@ -901,6 +926,7 @@ def build_story_skeleton(
     elif api_key:
         mode = "llm"
         total_b = max(1, len(batches))
+        batch_delay = _resolve_batch_delay_sec(llm_cfg)
         for batch_idx, batch in enumerate(batches, start=1):
             if progress_callback:
                 pct = int(((batch_idx - 1) / total_b) * 95)
@@ -916,6 +942,8 @@ def build_story_skeleton(
             if progress_callback:
                 pct = int((batch_idx / total_b) * 95)
                 progress_callback(pct, f"lot {batch_idx}/{total_b}")
+            if batch_delay > 0.0 and batch_idx < total_b:
+                time.sleep(batch_delay)
     else:
         total_b = max(1, len(batches))
         for batch_idx, batch in enumerate(batches, start=1):
@@ -1140,6 +1168,7 @@ def build_multi_project_story_skeleton(
     elif api_key:
         mode = "llm"
         total_b = max(1, len(batches))
+        batch_delay = _resolve_batch_delay_sec(llm_cfg)
         for batch_idx, batch in enumerate(batches, start=1):
             if progress_callback:
                 pct = int(((batch_idx - 1) / total_b) * 95)
@@ -1155,6 +1184,8 @@ def build_multi_project_story_skeleton(
             if progress_callback:
                 pct = int((batch_idx / total_b) * 95)
                 progress_callback(pct, f"lot {batch_idx}/{total_b}")
+            if batch_delay > 0.0 and batch_idx < total_b:
+                time.sleep(batch_delay)
     else:
         # Score déterministe par rush pour préserver les ratios début/milieu/fin de chaque vidéo
         total_src = max(1, len(source_projects_meta))

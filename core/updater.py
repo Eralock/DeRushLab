@@ -185,6 +185,11 @@ def launch_installer(installer_path: Path) -> None:
 
 
 RELEASE_CHANGELOG: dict[str, list[str]] = {
+    "0.2.15": [
+        "Ajout du mode IA Locale autonome (sans clé API, sans Ollama) via llama-server.exe avec recommandation automatique selon le PC.",
+        "Téléchargement intégré des modèles GGUF (Llama 3.2 3B, Qwen 2.5 7B, Llama 3.1 8B, Qwen 2.5 14B) avec progression en direct.",
+        "Optimisation des appels API (lots doublés à 240 segments + pause automatique entre lots pour éviter HTTP 429).",
+    ],
     "0.2.14": [
         "Nouveau mode par défaut « Dérush Propre (silences + répétitions) » pour les vidéos parlées (face-cam, interview, tuto, YouTube).",
         "Détection et suppression automatique des hésitations, faux départs et répétitions en conservant la dernière prise complète.",
